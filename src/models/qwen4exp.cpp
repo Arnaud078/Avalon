@@ -938,6 +938,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
         ggml_set_input(tok_embd);
     }
     cb(tok_embd, "mtp_tok_embd", il);
+    inp->tok_tab = model.tok_embd; // the ids are kept inside its rows (llm_graph_input_embd_h::set_input)
     // first in the graph: the lookup runs on the CPU (token embeddings in RAM), before the GPU part, which then makes a
     // single split (otherwise the GPU ops built first, the QSA pool layout, made a split of their own before it)
     ggml_build_forward_expand(gf, tok_embd);

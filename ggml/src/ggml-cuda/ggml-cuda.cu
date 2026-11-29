@@ -59,6 +59,7 @@
 #include "ggml-cuda/ssm-conv.cuh"
 #include "ggml-cuda/qsa-select.cuh"
 #include "ggml-cuda/qsa-decode.cuh"
+#include "ggml-cuda/nan-check.cuh"
 #include "ggml-cuda/ssm-scan.cuh"
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
@@ -546,6 +547,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
 
 #endif  // defined(GGML_USE_HIP)
+
+        if (ggml_cuda_nan_check_enabled()) {
+            ggml_cuda_nan_state_init(id, physical_id);  // never on the scan path: cudaMalloc waits for the device
+        }
     }
 
     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
@@ -8987,6 +8992,89 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_CUDA_NAN_CHECK: after a graph ran, name the tensors that hold a NaN or an infinity. An answer that is one token
+// over and over means the logits went NaN; this names the node that made it, or the state that carried it in
+static void ggml_cuda_nan_check_graph(ggml_backend_cuda_context & ctx, ggml_cgraph * gf) {
+    const int64_t max_elems = ggml_cuda_nan_check_max();
+    const int     n_nodes   = ggml_graph_n_nodes(gf);
+
+    auto usable = [&](const ggml_tensor * t) {
+        if (!t->buffer || !ggml_backend_buffer_is_cuda(t->buffer) ||
+                ((ggml_backend_cuda_buffer_context *) t->buffer->context)->device != ctx.device) {
+            return false;
+        }
+        if (!ggml_is_contiguous(t) || ggml_nelements(t) == 0 || ggml_nelements(t) > max_elems) {
+            return false;
+        }
+        return t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16 ||
+               t->type == GGML_TYPE_Q8_0  || t->type == GGML_TYPE_Q4_0;
+    };
+    auto describe = [&](const ggml_tensor * t, const int idx, const ggml_tensor * user, const int slot) {
+        char buf[256];
+        // the node count of the scanned subgraph: it tells the MTP draft's graph (about 200 nodes) from the
+        // target's (thousands), which the node index alone cannot (both start at 0)
+        if (idx >= 0) {
+            snprintf(buf, sizeof(buf), "gf %d | node %d | %s | %s ne %lld,%lld,%lld,%lld %s", n_nodes, idx, ggml_get_name(t),
+                     ggml_op_name(t->op), (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2],
+                     (long long) t->ne[3], ggml_type_name(t->type));
+        } else {
+            // a leaf has no name of its own: name it by the node that reads it
+            snprintf(buf, sizeof(buf), "gf %d | leaf | %s | %s ne %lld,%lld,%lld,%lld %s -> read by node %s slot %d",
+                     n_nodes, ggml_get_name(t), ggml_op_name(t->op), (long long) t->ne[0], (long long) t->ne[1],
+                     (long long) t->ne[2], (long long) t->ne[3], ggml_type_name(t->type),
+                     user ? ggml_op_name(user->op) : "?", slot);
+        }
+        return std::string(buf);
+    };
+    auto made_in_graph = [&](const ggml_tensor * t) {
+        for (int i = 0; i < n_nodes; ++i) {
+            if (ggml_graph_node(gf, i) == t) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::vector<const ggml_tensor *> ts;
+    std::vector<std::string>         names;
+
+    // the leaves first: a poisoned state or cache shows before the nodes that read it
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            const ggml_tensor * src = node->src[j];
+            if (!src || !usable(src) || made_in_graph(src)) {
+                continue;
+            }
+            bool seen = false;
+            for (const auto * o : ts) {
+                if (o->data == src->data) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                ts.push_back(src);
+                names.push_back(describe(src, -1, node, j));
+            }
+        }
+    }
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * dst = ggml_graph_node(gf, i);
+        if (usable(dst)) {
+            ts.push_back(dst);
+            names.push_back(describe(dst, i, nullptr, -1));
+        }
+    }
+
+    std::vector<ggml_cuda_nan_item> items(ts.size());
+    for (size_t i = 0; i < ts.size(); ++i) {
+        items[i] = { ts[i]->data, ggml_nelements(ts[i]), ts[i]->ne[0], (int) ts[i]->type };
+    }
+
+    ggml_cuda_nan_scan(ctx, items.data(), names, (int) items.size());
+}
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -9061,6 +9149,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+    if (ggml_cuda_nan_check_enabled()) {
+        ggml_cuda_nan_check_graph(*cuda_ctx, cgraph);
+    }
 
     return GGML_STATUS_SUCCESS;
 }

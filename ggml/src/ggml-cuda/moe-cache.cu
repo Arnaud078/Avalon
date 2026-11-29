@@ -8733,6 +8733,13 @@ static __device__ void moe_plan_copy(const volatile uint64_t * m_plan, uint64_t 
     }
 }
 
+// an activation that is not finite makes the experts' output not finite: the CPU's experts read the q8_0 blocks
+// (roundf(NaN) writes garbage bytes, a NaN block scale makes every value of the block NaN), the GPU's read the f32
+// rows. A zero row costs one expert's contribution, a NaN row costs the sequence
+static __device__ __forceinline__ float moe_finite(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
 static __global__ void k_moe_hosted_enter(const float * act, float * h_act, block_q8_0 * h_act8, int64_t n_act,
                                           const float * tk_logits, float * tk_weights, float tk_clamp, float tk_scale,
                                           int32_t * ids, int64_t ids_nb1, int32_t * h_ids, int n_used, int n_tokens,
@@ -8776,7 +8783,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
     const int b0 = tk_logits && rt.tagged ? 1 : 0;
     const int bx = (int) blockIdx.x - b0, n_copy = n_blocks - b0;
     for (int64_t i = bx * blockDim.x + threadIdx.x; h_act && bx >= 0 && i < n_act; i += (int64_t) n_copy * blockDim.x) {
-        h_act[i] = act[i];
+        h_act[i] = moe_finite(act[i]);
     }
     // and quantized for the CPU's experts as quantize_q8_1 does (a group of 32 threads per block): the CPU starts
     // from these bytes without quantizing them again
@@ -8785,7 +8792,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         const int group  = (bx * (int) blockDim.x + (int) threadIdx.x) / QK8_0;
         const int groups = n_copy * blockDim.x / QK8_0;
         for (int64_t ib = group; bx >= 0 && ib < n_act / QK8_0; ib += groups) {
-            const float xi   = act[ib * QK8_0 + lane];
+            const float xi   = moe_finite(act[ib * QK8_0 + lane]);
             const float amax = warp_reduce_max<QK8_0>(fabsf(xi));
             const float d    = amax / 127.0f;
             const int8_t q   = amax == 0.0f ? 0 : roundf(xi / d);
@@ -8804,7 +8811,7 @@ static __global__ void k_moe_hosted_enter(const float * act, float * h_act, bloc
         const int64_t n_blocks8  = n_act / n_embd * row_blocks;
         for (int64_t ib = group; ib < n_blocks8; ib += groups) {
             const int64_t t = ib / row_blocks, c = ib % row_blocks;
-            const float xi   = c < act_blocks ? act[t * n_embd + c * QK8_1 + lane] : 0.0f;
+            const float xi   = c < act_blocks ? moe_finite(act[t * n_embd + c * QK8_1 + lane]) : 0.0f;
             const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
             const float sum  = warp_reduce_sum<QK8_1>(xi);
             const float d    = amax / 127.0f;
@@ -10828,6 +10835,12 @@ static bool moe_hosted_act_f32() {
     return on;
 }
 
+// GGML_CUDA_MOE_ACT8_CHECK=1: look at the q8_0 blocks the CPU's experts are about to read (see moe_hosted_serve_one)
+static bool moe_act8_check() {
+    static const bool on = getenv("GGML_CUDA_MOE_ACT8_CHECK") && atoi(getenv("GGML_CUDA_MOE_ACT8_CHECK")) != 0;
+    return on;
+}
+
 // TAIL_SKIP was fitted on small passes (decode and MTP checks); on a prompt block its per-row loop is quadratic and it
 // almost never skips anything: it stands aside above this many tokens (GGML_CUDA_MOE_SMALL_PASS_MAX)
 static int moe_small_pass_max() {
@@ -11020,6 +11033,43 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
                 memcpy(act.data() + (size_t) j * layer->n_embd, layer->h_act + (size_t) t * layer->n_embd, layer->n_embd * sizeof(float));
             }
         }
+        // GGML_CUDA_MOE_ACT8_CHECK=1: the entry kernel's quantizer drops a non-finite activation, so a non-finite
+        // scale in these bytes means they were not written by it. With the f32 rows (GGML_CUDA_MOE_HOSTED_F32=1) the
+        // same tokens say whether the activations were finite on their way out of the GPU
+        if (moe_act8_check()) {
+            static int logged = 0;
+            const int nb_row = (int) (layer->n_embd / QK8_0);
+            int bad_blocks = 0, bad_rows = 0, first_row = -1, bad_f32 = 0;
+            for (int j = 0; j < n_cpu; j++) {
+                const int t = cpu_rows[j] / layer->n_used;
+                const block_q8_0 * b8 = (const block_q8_0 *) (st->act8.data() + (size_t) j * q8_row);
+                int row_bad = 0;
+                for (int ib = 0; ib < nb_row; ib++) {
+                    row_bad += !isfinite(__half2float(b8[ib].d));
+                }
+                if (!row_bad) {
+                    continue;
+                }
+                bad_blocks += row_bad;
+                bad_rows++;
+                if (first_row < 0) {
+                    first_row = t;
+                }
+                if (layer->h_act) {
+                    const float * f = layer->h_act + (size_t) t * layer->n_embd;
+                    for (int i = 0; i < layer->n_embd; i++) {
+                        bad_f32 += !isfinite(f[i]);
+                    }
+                }
+            }
+            if (bad_blocks && logged < 6) {
+                logged++;
+                GGML_LOG_WARN("act8 check (layer %d): %d non-finite scales in %d of %d CPU rows, first token %d, "
+                        "non-finite f32 of those rows: %d, h_act %s\n",
+                        layer->layer_number, bad_blocks, bad_rows, n_cpu, first_row, bad_f32,
+                        layer->h_act ? "mapped" : "absent");
+            }
+        }
         out.resize((size_t) n_cpu * layer->n_embd);
         g_session_suppressed++;
         // ARENA: the absent experts the arena holds are read there; the others are read into slots with O_DIRECT first (in
@@ -11209,6 +11259,28 @@ static void moe_hosted_serve_one(moe_hosted_state * st, uint32_t seq) {
 bool ggml_cuda_moe_hosted_active() {
     std::lock_guard<std::mutex> lock(g_hosted_mu);
     return !g_hosted.empty();
+}
+
+// a block of this device, launched outside a graph capture, is published and not served yet: its kernels spin on the
+// host's answer, so a driver call that waits for the device (cudaMalloc, cudaFree) must not be made meanwhile
+bool ggml_cuda_moe_hosted_waiting(int device) {
+    std::vector<moe_hosted_state *> sts;
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        for (auto & entry : g_hosted) {
+            moe_hosted_state * s = entry.second.get();
+            if (s && (g_hosted.size() == 1 || s->device->logical == device)) {
+                sts.push_back(s);
+            }
+        }
+    }
+    for (moe_hosted_state * s : sts) {
+        std::lock_guard<std::mutex> lock(s->server_mu);
+        if (s->server_pending > 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Wait for the stream (or the event) like cudaStreamSynchronize / cudaEventSynchronize, answering the

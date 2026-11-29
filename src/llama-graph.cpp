@@ -172,13 +172,75 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+// LLAMA_MTP_IN_CHECK=1: what the draft's inputs carry before its graph runs: the ids it gathers rows for, those rows
+// when the table can be read here, the hidden rows copied from the target's host buffer
+static bool mtp_in_check() {
+    static const bool on = getenv("LLAMA_MTP_IN_CHECK") != nullptr && atoi(getenv("LLAMA_MTP_IN_CHECK")) != 0;
+    return on;
+}
+
+// ids outside the table read past its end: row 0 stands in for them, and the pass says so
+static void mtp_clamp_ids(const ggml_tensor * tab, const llama_ubatch * ubatch, std::vector<int32_t> & ids) {
+    ids.assign(ubatch->token, ubatch->token + ubatch->n_tokens);
+
+    int     n_bad  = 0;
+    int32_t first  = 0;
+
+    for (int32_t & id : ids) {
+        if (id < 0 || id >= (int32_t) tab->ne[1]) {
+            if (n_bad == 0) {
+                first = id;
+            }
+            ++n_bad;
+            id = 0;
+        }
+    }
+
+    if (n_bad) {
+        static int logged = 0;
+        if (logged < 4) {
+            ++logged;
+            LLAMA_LOG_WARN("%s: %d of %d ids are outside the token table (%lld rows), the first was %d: row 0 stands in\n",
+                    __func__, n_bad, (int) ubatch->n_tokens, (long long) tab->ne[1], first);
+        }
+    }
+}
+
+// non-finite elements of one row of an F32 / F16 table: other types are not read here
+static int mtp_tab_row_bad(const ggml_tensor * tab, const int64_t id) {
+    const char * row = (const char *) tab->data + id*tab->nb[1];
+    int          bad = 0;
+
+    if (tab->type == GGML_TYPE_F32) {
+        const uint32_t * b = (const uint32_t *) row;
+
+        for (int64_t i = 0; i < tab->ne[0]; i++) {
+            bad += (b[i] & 0x7FFFFFFFu) >= 0x7F800000u;
+        }
+    } else if (tab->type == GGML_TYPE_F16) {
+        const uint16_t * h = (const uint16_t *) row;
+
+        for (int64_t i = 0; i < tab->ne[0]; i++) {
+            bad += (h[i] & 0x7FFFu) >= 0x7C00u;
+        }
+    }
+
+    return bad;
+}
+
 void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
     ASSERT_EMBD_OR_TOKEN(*ubatch);
 
     const int64_t n_tokens = ubatch->n_tokens;
 
     if (ubatch->token) {
-        ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
+        if (tok_tab) {
+            static thread_local std::vector<int32_t> ids;
+            mtp_clamp_ids(tok_tab, ubatch, ids);
+            ggml_backend_tensor_set(tokens, ids.data(), 0, n_tokens*ggml_element_size(tokens));
+        } else {
+            ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
+        }
     } else {
         // note: mtmd embedding input goes through here
         GGML_ASSERT(ubatch->embd);
@@ -235,6 +297,71 @@ void llm_graph_input_embd_h::set_input(const llama_ubatch * ubatch) {
         GGML_ASSERT(n_embd == h->ne[0]);
 
         ggml_backend_tensor_set(h, ubatch->embd, 0, n_tokens*n_embd*ggml_element_size(h));
+    }
+
+    if (mtp_in_check()) {
+        static int  logged = 0;
+        static bool told   = false;
+
+        if (!told) {
+            told = true;
+            LLAMA_LOG_INFO("%s: the token table: %s, %s [%lld, %lld], %s; the hidden rows come from %s\n",
+                    __func__, tok_tab ? ggml_get_name(tok_tab) : "none",
+                    tok_tab ? ggml_type_name(tok_tab->type) : "-",
+                    tok_tab ? (long long) tok_tab->ne[0] : 0, tok_tab ? (long long) tok_tab->ne[1] : 0,
+                    tok_tab && tok_tab->buffer && ggml_backend_buffer_is_host(tok_tab->buffer) ? "host memory"
+                                                                                               : "device memory",
+                    h_src && h_src->host ? "the target's host output buffer"
+                                         : (h_src && h_src->src ? "rows on a device" : "the batch"));
+        }
+
+        int64_t lo = INT64_MAX, hi = -1;
+        int bad_rows = 0, bad_elems = 0, first_id = -1, bad_h = 0;
+
+        if (ubatch->token) {
+            for (int64_t i = 0; i < n_tokens; i++) {
+                const int32_t id = ubatch->token[i];
+
+                lo = std::min(lo, (int64_t) id);
+                hi = std::max(hi, (int64_t) id);
+
+                if (tok_tab && tok_tab->data && ggml_backend_buffer_is_host(tok_tab->buffer) &&
+                        id >= 0 && id < (int32_t) tok_tab->ne[1]) {
+                    const int b = mtp_tab_row_bad(tok_tab, id);
+
+                    if (b) {
+                        bad_rows++;
+                        bad_elems += b;
+                        first_id = first_id < 0 ? id : first_id;
+                    }
+                }
+            }
+        }
+
+        if (h_src && h_src->host) {
+            const int64_t r0 = h_src->row0 + h_src->row_base;
+            const int64_t n  = std::min(n_tokens, h_src->n_rows - r0);
+
+            for (int64_t i = 0; i < n; i++) {
+                for (int64_t j = 0; j < h->ne[0]; j++) {
+                    bad_h += !std::isfinite(h_src->host[(r0 + i)*h->ne[0] + j]);
+                }
+            }
+
+            if (h_src->row_first) {
+                for (int64_t j = 0; j < h->ne[0]; j++) {
+                    bad_h += !std::isfinite(h_src->row_first[j]);
+                }
+            }
+        }
+
+        if (logged < 8 && (!ubatch->token || bad_rows || bad_h)) {
+            ++logged;
+            LLAMA_LOG_WARN("%s: %s, %d rows, ids [%lld, %lld]: %d table rows hold %d non-finite (first id %d), "
+                           "the hidden rows hold %d non-finite\n", __func__,
+                    ubatch->token ? "ids" : "embd: the token rows keep what the last pass left them",
+                    (int) n_tokens, lo == INT64_MAX ? 0 : lo, hi, bad_rows, bad_elems, first_id, bad_h);
+        }
     }
 }
 

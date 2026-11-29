@@ -3,6 +3,12 @@
 #include <cstdint>
 #include <cstring>
 
+// a non-finite activation value makes the block's scale (amax/127) non-finite, and every value of the block with it:
+// the products and the CPU's experts then read garbage. Zero costs one block's share, a NaN costs the sequence
+static __device__ __forceinline__ float quant_finite(float x) {
+    return isfinite(x) ? x : 0.0f;
+}
+
 #if defined(BLACKWELL_MMA_AVAILABLE)
 // this maps to 256-bit loads in PTX on supported devices,
 // and otherwise falls back to 2 128-bit loads
@@ -83,7 +89,7 @@ static __global__ void quantize_q8_1(
     const int64_t iqs = i_cont % QK8_1; // quant index
 
     ggml_cuda_pdl_sync();
-    const float xi = i0 < ne00 ? x[i03*s03 + i02*s02 + i01*s01 + i00] : 0.0f;
+    const float xi = i0 < ne00 ? quant_finite(x[i03*s03 + i02*s02 + i01*s01 + i00]) : 0.0f;
     float amax = fabsf(xi);
     float sum = xi;
 
@@ -490,7 +496,11 @@ static __global__ void quantize_mmq_q8_1(
     const int64_t iqs     = i0 % QK8_1_MMQ; // quant index in block
 
     // Load 4 floats per thread and calculate max. abs. value between them:
-    const float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = i0 < ne00 ? x4[(base_idx + i00)/4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    xi.x = quant_finite(xi.x);
+    xi.y = quant_finite(xi.y);
+    xi.z = quant_finite(xi.z);
+    xi.w = quant_finite(xi.w);
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));

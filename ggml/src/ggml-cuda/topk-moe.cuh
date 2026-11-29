@@ -123,14 +123,15 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
         }
     }
 
-    // Sanitize NaN to -FLT_MAX so the iterative argmax produces unique expert IDs.
+    // Sanitize NaN and +inf to -FLT_MAX so the iterative argmax produces unique expert IDs.
     // NaN comparisons always return false, which would cause the same expert to be
-    // selected repeatedly. -FLT_MAX compares normally and is still excluded by the
-    // -INFINITY sentinel used after each selection round.
+    // selected repeatedly. +inf would take a slot of the top-k with an unusable weight.
+    // -FLT_MAX compares normally and is still excluded by the -INFINITY sentinel used
+    // after each selection round.
     // More relevant for the cuBLAS path. See https://github.com/ggml-org/llama.cpp/issues/19659
 #pragma unroll
     for (int i = 0; i < experts_per_thread; i++) {
-        if (__isnanf(wt[i])) {
+        if (__isnanf(wt[i]) || wt[i] == INFINITY) {
             wt[i] = -FLT_MAX;
         }
     }
@@ -252,7 +253,10 @@ __device__ __forceinline__ void topk_moe_warp(const bool active, const float * l
     for (int i = 0; i < experts_per_thread; i++) {
         const int idx = i * WARP_SIZE + lane;
         if (idx < n_expert_used) {
-            weights[idx] = output_weights[i] * scale_val;
+            const float w = output_weights[i] * scale_val;
+            // a non-finite weight (a non-finite logit, or 0/0 in the normalization) would make the routed
+            // expert's output non-finite and poison the hidden state: drop that expert instead
+            weights[idx] = isfinite(w) ? w : 0.0f;
         }
     }
 }
