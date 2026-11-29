@@ -176,6 +176,9 @@ public:
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
     ggml_tensor * h      = nullptr; // F32 [n_embd, n_batch]
 
+    // the table the graph gathers its token rows from (its rows are checked, and ids past its end made to read row 0)
+    const ggml_tensor * tok_tab = nullptr;
+
     const llama_mtp_h_src * h_src = nullptr; // h copied on the device when its source is set (the MTP draft)
     bool h_dev = false;                      // built for that copy: h on the GPU (graph_get_cb), not reused otherwise
 

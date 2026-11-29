@@ -3,9 +3,9 @@
 //   1. the indexer's score of every live pool visible to the query, -inf for the others (up to max(live, n_top) columns,
 //      what the top-k reads);
 //   2. the top n_top pools (the radix top-k; with no more live pools than n_top, written without its passes);
-//   3. the visible cells of the chosen pools and of the tail, in order, first: their count, the attention's mask (0 for
-//      them, -inf after) and its KV length (the count rounded up to FATTN_KQ_STRIDE);
-//   4. those cells' K and V rows to F16 (zeros up to the KV length, nothing past it);
+//   3. the visible cells of the chosen pools and of the tail, in order, first: their count (never 0), the attention's
+//      mask (0 for them, -inf after) and its KV length (the count rounded up to FATTN_KQ_STRIDE);
+//   4. those cells' K and V rows to F16 (cell 0's zeros past the count, every row of the buffer);
 //   5. the flash attention over them, stopped at that KV length.
 #include "qsa-decode.cuh"
 #include "fattn.cuh"
@@ -196,6 +196,11 @@ static __device__ __forceinline__ int32_t qsa_dec_cell(const qsa_dec_args & a, c
     return pc >= 0 && pc <= a.tok_pos[t] ? c : -1;
 }
 
+// the queries that found no cell at all, counted across the process: their mask would be all -inf, the attention's
+// 1/rowsum of a zero accumulator is NaN, and NaN in the logits repeats one token forever (an answer of slashes)
+static __device__ unsigned g_qsa_dec_no_cell = 0;
+#define QSA_DEC_NO_CELL_LOG 16   // the printed ones, the rest is only counted
+
 static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {
     const int t = blockIdx.x;
     const int n_real = min(a.n_pool, max(a.meta[1], 0));
@@ -223,24 +228,39 @@ static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {
             rows[o++] = c;
         }
     }
-    const int total = s_n[QSA_DEC_CT_THREADS - 1];
+    int total = s_n[QSA_DEC_CT_THREADS - 1];
+    if (total == 0) {
+        // nothing visible to the query (no live pool under the layout's meta, an empty tail): cell 0, the zeros every
+        // layout writes, stands in for it, so the mask holds one 0, the KV length is a whole tile, and the row comes
+        // out a finite 0. Left alone the mask is all -inf: 1/rowsum of a 0 accumulator is inf, and the KV length is 0
+        // while the attention runs one batch whatever the length says (fattn-mma-f16.cuh, the last iter with
+        // kb0_stop 0), reading rows nothing wrote
+        if (threadIdx.x == 0) {
+            rows[0] = 0;
+            if (atomicAdd(&g_qsa_dec_no_cell, 1u) < QSA_DEC_NO_CELL_LOG) {
+                const int32_t t0 = *(const int32_t *) ((const char *) a.tail + t*a.s_tail);
+                printf("qsa_decode: query %d of %d has no visible cell: tok_pos %d, meta %d %d, pools %d live %d, "
+                       "top %d, tail %d (first %d at pos %d), cells %d, kpool %d\n",
+                       t, a.n_t, a.tok_pos[t], a.meta[0], a.meta[1], a.n_pool, n_real, a.n_top, a.n_tail, t0,
+                       t0 >= 0 && t0 < a.n_cells ? a.cell_pos[t0] : -2, a.n_cells, a.kpool);
+            }
+        }
+        total = 1;
+    }
     const int kv_max = min(a.n_sel, (total + FATTN_KQ_STRIDE - 1) / FATTN_KQ_STRIDE * FATTN_KQ_STRIDE);
     half * mask = a.mask + (size_t) t*a.n_sel;
     for (int i = threadIdx.x; i < a.n_sel; i += QSA_DEC_CT_THREADS) {
         mask[i] = i < total ? __float2half(0.0f) : __float2half(-INFINITY);
         if (i >= total) {
-            // past the count: cell 0 (finite, masked) up to the KV length, then nothing to gather (get_rows_q skips -2).
-            // Under CUDA every row past the count is cell 0: the tensor-core attention (stream-k, several blocks a tile)
-            // runs a block's first batch even past the KV length, and a NaN left in rows that were not gathered makes
-            // the output NaN (QSA_DECODE with 2 and 4 queries; a short answer made of token 0, no draft accepted).
+            // past the count: cell 0, so every row of the gathered buffer is finite. Every row is gathered, on both
+            // paths: the tensor-core attention (stream-k, several blocks a tile) runs a block's batch even past the KV
+            // length (the last iter of a tile with kb0_stop 0), and a row left unwritten holds whatever the pool had
+            // there - a NaN read as V is 0 * NaN in the accumulation (QSA_DECODE with 2 and 4 queries; a short answer
+            // made of token 0, no draft accepted). The count is never 0 (see above), so the KV length is a whole tile.
             // RTX 4090, a launch: the gather 6.7 us against 3.5 on a short context, 11.1 either way after 19k tokens;
             // the attention a block a tile instead (it stops at the KV length) 8.4 us against 7.0 + 2.6, 40.8 against
             // 11.6 after 19k tokens
-#if defined(GGML_USE_HIP)
-            rows[i] = i < kv_max ? 0 : -2;
-#else
             rows[i] = 0;
-#endif // defined(GGML_USE_HIP)
         }
     }
     if (threadIdx.x == 0) {
@@ -249,18 +269,13 @@ static __global__ void k_qsa_dec_compact(const qsa_dec_args a) {
     }
 }
 
-// 4. a warp per (row, query): its K and V rows of every KV head to F16, zeros past the count, nothing past the KV length
+// 4. a warp per (row, query): its K and V rows of every KV head to F16, zeros past the count
 static constexpr int QSA_DEC_GATHER_ROWS = QSA_DEC_THREADS / WARP_SIZE;
 
 static __global__ void k_qsa_dec_gather(const qsa_dec_args a) {
     const int t = blockIdx.y;
     const int i = blockIdx.x*QSA_DEC_GATHER_ROWS + threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
-#if defined(GGML_USE_HIP)
-    if (i >= a.kv_max[t]) {
-        return;
-    }
-#endif // defined(GGML_USE_HIP)
     const int32_t c = i < a.cnt[t] ? a.rows[(size_t) t*a.n_sel + i] : -1;
     const size_t o = ((size_t) t*a.n_sel + i)*a.n_kvh*a.D;
     for (int h = 0; h < a.n_kvh; ++h) {

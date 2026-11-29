@@ -13,6 +13,12 @@ static __device__ __forceinline__ float li_mask(const half * m_row, const int32_
     return __half2float(m_row[i_kv]);
 }
 
+// the score of one key, the mask added: -INFINITY means "not selectable" (qsa-select). A score that is not finite (a
+// poisoned query or key row) means the same: left as +inf or NaN it would win the top-k of every query of the batch
+static __device__ __forceinline__ float li_score(float s) {
+    return isfinite(s) ? s : -INFINITY;
+}
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 #if defined(TURING_MMA_AVAILABLE)
 
@@ -216,7 +222,7 @@ static __global__ void lightning_indexer_kernel_wmma(
         if (i_kv < n_kv) {
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
-            dst_base[i_kv] = score_k + li_mask(m_base, cpos, tpos, i_batch, i_kv);
+            dst_base[i_kv] = li_score(score_k + li_mask(m_base, cpos, tpos, i_batch, i_kv));
         }
     }
 }
@@ -411,7 +417,7 @@ static __global__ void lightning_indexer_kernel_vec(
         float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
         if (i_kv < n_kv_live) {
             const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-            dst_base[i_kv] = dst_shared[tid] + li_mask(m_base, cpos, tpos, i_batch, i_kv);
+            dst_base[i_kv] = li_score(dst_shared[tid] + li_mask(m_base, cpos, tpos, i_batch, i_kv));
         } else if (i_kv < n_kv) {
             dst_base[i_kv] = -INFINITY;
         }
@@ -572,7 +578,7 @@ static __global__ void lightning_indexer_kernel_tile(
     for (int j = 0; j < KEYS_PER_THREAD; ++j) {
         const int i_kv = start_kv + kl + j*KEY_LANES;
         if (i_kv < n_kv) {
-            dst_base[i_kv] = score[j] + li_mask(m_base, cpos, tpos, i_batch, i_kv);
+            dst_base[i_kv] = li_score(score[j] + li_mask(m_base, cpos, tpos, i_batch, i_kv));
         }
     }
 }
@@ -795,7 +801,12 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
             for (int q = 0; q < 4; q++) {
                 li_f4 v = {mk[q >> 1][4*(q & 1)], mk[q >> 1][4*(q & 1) + 1], mk[q >> 1][4*(q & 1) + 2], mk[q >> 1][4*(q & 1) + 3]};
                 if (scored) {
-                    v += __builtin_bit_cast(li_f4, *(const li_u4 *) &sc[o_r][o_c + 4*q]);
+                    li_f4 s = __builtin_bit_cast(li_f4, *(const li_u4 *) &sc[o_r][o_c + 4*q]);
+#pragma unroll
+                    for (int e = 0; e < 4; e++) {
+                        s[e] = li_score(s[e]);
+                    }
+                    v += s;
                 }
                 dp[q] = __builtin_bit_cast(li_u4, v);
             }
@@ -803,7 +814,7 @@ static __global__ void __launch_bounds__(256) lightning_indexer_kernel_f16(
 #pragma unroll
             for (int j = 0; j < 16; j++) {
                 if (base + o_c + j < n_kv) {
-                    d_row[base + o_c + j] = (scored ? sc[o_r][o_c + j] : 0.0f) + mk[j >> 3][j & 7];
+                    d_row[base + o_c + j] = li_score((scored ? sc[o_r][o_c + j] : 0.0f) + mk[j >> 3][j & 7]);
                 }
             }
         }
