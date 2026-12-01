@@ -523,6 +523,15 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
         }
         return 1;
     }
+    if (table_id == MMVQ_PARAMETERS_RDNA2) {
+        // Navi21 (RX 6800): the fall-through 1-warp block (32 threads) does not saturate the memory
+        // pipeline; a naive 256-thread GEMV on the Q8_0 lm_head shape reads at full card bandwidth.
+        // 4 warps for 1 - 4 columns (decode and MTP verification), as measured on RDNA3.
+        if (type == GGML_TYPE_Q8_0 && ncols_dst <= 4) {
+            return 4;
+        }
+        return 1;
+    }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
         // RDNA3 (W7900): stricter whitelist than RDNA4.
         // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
