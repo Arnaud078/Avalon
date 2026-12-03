@@ -9067,6 +9067,40 @@ static void ggml_cuda_nan_check_graph(ggml_backend_cuda_context & ctx, ggml_cgra
         }
     }
 
+    // CPY nodes bring rows across a split: when the source sits in host memory, read it too, to tell a stale copy
+    // from a source that was already non-finite. Only f32/f16, the scan is a hunt tool and host bytes are cheap
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor * cpy = ggml_graph_node(gf, i);
+        if (cpy->op != GGML_OP_CPY || !usable(cpy)) {
+            continue;
+        }
+        const ggml_tensor * src = cpy->src[0];
+        if (!src || !src->buffer || !ggml_backend_buffer_is_host(src->buffer) || !ggml_is_contiguous(src) ||
+                ggml_nelements(src) != ggml_nelements(cpy)) {
+            continue;
+        }
+        int64_t bad = 0;
+        if (src->type == GGML_TYPE_F32) {
+            const uint32_t * b = (const uint32_t *) src->data;
+            for (int64_t j = 0; j < ggml_nelements(src); ++j) {
+                bad += (b[j] & 0x7FFFFFFFu) >= 0x7F800000u;
+            }
+        } else if (src->type == GGML_TYPE_F16) {
+            const uint16_t * h = (const uint16_t *) src->data;
+            for (int64_t j = 0; j < ggml_nelements(src); ++j) {
+                bad += (h[j] & 0x7FFFu) >= 0x7C00u;
+            }
+        } else {
+            continue;
+        }
+        if (bad) {
+            GGML_LOG_WARN("nan_check: dev %d: gf %d | cpy src node %d | %s | %s ne %lld,%lld,%lld,%lld %s (host): %lld element(s) not finite\n",
+                    ctx.device, n_nodes, i, ggml_get_name(src), ggml_op_name(src->op),
+                    (long long) src->ne[0], (long long) src->ne[1], (long long) src->ne[2], (long long) src->ne[3],
+                    ggml_type_name(src->type), (long long) bad);
+        }
+    }
+
     std::vector<ggml_cuda_nan_item> items(ts.size());
     for (size_t i = 0; i < ts.size(); ++i) {
         items[i] = { ts[i]->data, ggml_nelements(ts[i]), ts[i]->ne[0], (int) ts[i]->type };
