@@ -701,8 +701,10 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
         cb(res_hc, "hc_init", -1);
     } else if (cparams.stage_in) {
         GGML_ASSERT(ggml_nelements(cparams.stage_in) >= n_embd*hc*n_tokens);
+        // the stage's copy carries the source's layout: a broadcast view's zero stride repeats the base's rows,
+        // so read the copy by its strides (the same values for a contiguous copy)
         res_hc = ggml_view_3d(ctx0, cparams.stage_in, n_embd, hc, n_tokens,
-                n_embd*ggml_element_size(cparams.stage_in), n_embd*hc*ggml_element_size(cparams.stage_in), 0);
+                cparams.stage_in->nb[1], cparams.stage_in->nb[2], 0);
         cb(res_hc, "stage_in", -1);
     } else {
         // the reservation of the graphs (no buffer from the previous stage yet): an input of the same shape
