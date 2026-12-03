@@ -1263,7 +1263,9 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
             }
         }
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (!ggml_cuda_moe_hosted_wait((void *) stream, nullptr, ctx.device)) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
     static int64_t t_wait = 0, n_blocks = 0, t_gap = 0;
     const int64_t t_sync1 = timing ? ggml_time_us() : 0;
 

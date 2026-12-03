@@ -8412,20 +8412,22 @@ static void ggml_cuda_elided_release(ggml_backend_cuda_context * cuda_ctx) {
     if (cuda_ctx->elided_rescues.empty()) {
         return;
     }
-    bool sync = false;
+    bool free_pending = false;
     for (auto & r : cuda_ctx->elided_rescues) {
         for (auto & s : r.saved) {
             s.first->data = s.second;
         }
-        if (!r.pooled) {
-            if (!sync) {
-                // a hosted MoE block launched outside a capture may still wait for its mailbox: served here first,
-                // a plain device wait would never end (4 slots, a prompt's last ubatch with other slots decoding)
-                (void) ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device);
-                CUDA_CHECK(cudaDeviceSynchronize());
-                sync = true;
+        free_pending = free_pending || !r.pooled;
+    }
+    if (free_pending) {
+        // a hosted MoE block may be paused waiting for this thread: serve it while the device finishes
+        if (!ggml_cuda_moe_hosted_wait((void *) cuda_ctx->stream(), nullptr, cuda_ctx->device)) {
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+        for (auto & r : cuda_ctx->elided_rescues) {
+            if (!r.pooled) {
+                CUDA_CHECK(cudaFree(r.mem));
             }
-            CUDA_CHECK(cudaFree(r.mem));
         }
     }
     cuda_ctx->elided_rescues.clear();
