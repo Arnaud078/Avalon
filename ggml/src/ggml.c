@@ -1822,6 +1822,7 @@ static struct ggml_tensor * ggml_new_tensor_impl(
     GGML_ASSERT(n_dims >= 1 && n_dims <= GGML_MAX_DIMS);
 
     // find the base tensor and absolute offset
+    const char * view_named = view_src != NULL ? view_src->name : "";
     if (view_src != NULL && view_src->view_src != NULL) {
         view_offs += view_src->view_offs;
         view_src   = view_src->view_src;
@@ -1841,6 +1842,16 @@ static struct ggml_tensor * ggml_new_tensor_impl(
         data_size *= ne[i];
     }
 
+    if (view_src != NULL && data_size != 0 && data_size + view_offs > ggml_nbytes(view_src)) {
+        GGML_LOG_ERROR("%s: view of %s (%s ne %lld,%lld,%lld,%lld %s nbytes %zu) ne %lld,%lld,%lld,%lld %s: "
+                "resolved view_offs %zu + data_size %zu > nbytes %zu (the view was %s)\n",
+                __func__, ggml_get_name(view_src), ggml_op_name(view_src->op),
+                (long long) view_src->ne[0], (long long) view_src->ne[1], (long long) view_src->ne[2],
+                (long long) view_src->ne[3], ggml_type_name(view_src->type), ggml_nbytes(view_src),
+                (long long) ne[0], (long long) ne[1], (long long) ne[2], (long long) ne[3], ggml_type_name(type),
+                view_offs, data_size, ggml_nbytes(view_src), view_named);
+        GGML_ABORT("view tensor out of its source");
+    }
     GGML_ASSERT(view_src == NULL || data_size == 0 || data_size + view_offs <= ggml_nbytes(view_src));
 
     void * data = view_src != NULL ? view_src->data : NULL;
