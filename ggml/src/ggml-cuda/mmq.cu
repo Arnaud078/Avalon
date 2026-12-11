@@ -1246,13 +1246,15 @@ static int moe_block_grouped_impl(ggml_backend_cuda_context & ctx, const ggml_cg
     static const bool timing = getenv("GGML_CUDA_MOE_GROUPED_TIMING") && atoi(getenv("GGML_CUDA_MOE_GROUPED_TIMING")) != 0;
     const int64_t t_sync0 = timing ? ggml_time_us() : 0;
     if (hooks && hooks->waiting) {
-        static thread_local cudaEvent_t back = nullptr;
-        if (!back) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&back, cudaEventDisableTiming));
+        // the event belongs to the device it was made on: one per device, this thread serves both cards
+        static thread_local cudaEvent_t back[GGML_CUDA_MAX_DEVICES] = {};
+        if (ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES && !back[ctx.device]) {
+            ggml_cuda_set_device(ctx.device);   // the event on the stream's device
+            CUDA_CHECK(cudaEventCreateWithFlags(&back[ctx.device], cudaEventDisableTiming));
         }
-        CUDA_CHECK(cudaEventRecord(back, stream));
+        CUDA_CHECK(cudaEventRecord(back[ctx.device], stream));
         while (true) {
-            const cudaError_t q = cudaEventQuery(back);
+            const cudaError_t q = cudaEventQuery(back[ctx.device]);
             if (q == cudaSuccess) {
                 break;
             }
