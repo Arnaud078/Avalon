@@ -937,14 +937,41 @@ const uint8_t * ggml_cuda_moe_f16_iq2s_grid(cudaStream_t stream) {
 #if defined(MOE_F16_HIP)
     static std::mutex mutex;
     static uint8_t * grids[GGML_CUDA_MAX_DEVICES] = {};
-    std::lock_guard<std::mutex> lock(mutex);
+    static cudaStream_t made[GGML_CUDA_MAX_DEVICES] = {};
     const int device = ggml_cuda_get_device();
+    if (grids[device] != nullptr) {
+        return grids[device];
+    }
+    std::lock_guard<std::mutex> lock(mutex);
     if (grids[device] == nullptr) {
         CUDA_CHECK(cudaMalloc(&grids[device], 1024*16));
-        k_iq2s_grid16<<<8, 256, 0, stream>>>(grids[device]);
-        CUDA_CHECK(cudaGetLastError());
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess && capture != cudaStreamCaptureStatusNone) {
+            // captured: the kernel goes on the caller's stream, ordered with the kernels that follow it in the graph
+            k_iq2s_grid16<<<8, 256, 0, stream>>>(grids[device]);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            (void) cudaGetLastError();
+            // a stream of our own, once per device: a sync of the caller's compute stream inside an op waits behind
+            // everything queued on it, and one of those kernels can be the answer a hosted block waits for
+            if (!made[device] && hipStreamCreate(&made[device]) != hipSuccess) {
+                (void) cudaGetLastError();
+                made[device] = nullptr;
+            }
+            const cudaStream_t s = made[device] ? made[device] : stream;
+            k_iq2s_grid16<<<8, 256, 0, s>>>(grids[device]);
+            CUDA_CHECK(cudaGetLastError());
+            cudaEvent_t ev = nullptr;
+            if (made[device] && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess && ev) {
+                CUDA_CHECK(cudaEventRecord(ev, made[device]));
+                CUDA_CHECK(cudaStreamWaitEvent(stream, ev, 0));   // the caller's stream waits, the host does not
+                CUDA_CHECK(cudaEventDestroy(ev));
+            } else {
+                (void) cudaGetLastError();
+                CUDA_CHECK(cudaStreamSynchronize(s));
+            }
+        }
         // the kernels of any stream read it from now on
-        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     return grids[device];
 #else
