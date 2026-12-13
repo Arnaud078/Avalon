@@ -11686,11 +11686,26 @@ static void moe_hosted_server(moe_hosted_state * st) {
     }
 }
 
+// the device's allocations (a cudaMalloc, a memset that waits) run with g_hosted_mu free: ggml_cuda_moe_hosted_wait
+// takes that mutex to find the states it serves, and a thread held there is the one these rows go to. One creator at
+// a time, the map read twice (the second read is under the lock, so a state made while we allocated is taken over)
+static std::mutex g_hosted_create_mu;
+
 static moe_hosted_state * moe_hosted_state_for(moe_cache_session & session, moe_cache_device & device) {
-    std::lock_guard<std::mutex> lock(g_hosted_mu);
-    auto & entry = g_hosted[{&session, device.logical}];
-    if (entry) {
-        return entry.get();
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        auto it = g_hosted.find({&session, device.logical});
+        if (it != g_hosted.end() && it->second) {
+            return it->second.get();
+        }
+    }
+    std::lock_guard<std::mutex> create(g_hosted_create_mu);
+    {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        auto it = g_hosted.find({&session, device.logical});
+        if (it != g_hosted.end() && it->second) {
+            return it->second.get();
+        }
     }
     std::unique_ptr<moe_hosted_state> st(new moe_hosted_state());
     st->session = &session;
@@ -11739,6 +11754,8 @@ static moe_hosted_state * moe_hosted_state_for(moe_cache_session & session, moe_
         }
     }
     st->server = std::thread(moe_hosted_server, st.get());
+    std::lock_guard<std::mutex> lock(g_hosted_mu);
+    auto & entry = g_hosted[{&session, device.logical}];
     entry = std::move(st);
     return entry.get();
 }
