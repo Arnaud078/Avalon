@@ -2301,7 +2301,21 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
                     // stream lost its own at every fill and waited ~1.2 ms behind a copy of the main
                     // stream (itself waiting on a kernel) for a fill of ~60 us. Polled, it keeps its
                     // engine; a fill lasts tens of microseconds, this thread has nothing else to do.
+                    // Bounded: a fill whose pinned stage went away under it (ensure_stages frees them) has no
+                    // completion to wait for. Give up and report it: the slot resets, the fill counts as a failure,
+                    // and the fatal error below is what already marks the device dead.
+                    static const int64_t poll_limit_us = [] {
+                        const char * v = getenv("GGML_CUDA_MOE_FILL_POLL_LIMIT_MS");
+                        return v && atoi(v) > 0 ? (int64_t) atoi(v) * 1000 : (int64_t) 30000000;
+                    }();
+                    const int64_t t_poll = ggml_time_us();
                     while ((error = cudaStreamQuery(stream)) == cudaErrorNotReady) {
+                        if (ggml_time_us() - t_poll > poll_limit_us) {
+                            MOE_CACHE_LOG("[moe-cache] CUDA%d fill: no completion after %lld ms, giving up\n",
+                                    device->physical, (long long) (poll_limit_us / 1000));
+                            error = cudaErrorNotReady;
+                            break;
+                        }
 #if defined(__x86_64__)
                         __builtin_ia32_pause();
 #endif
