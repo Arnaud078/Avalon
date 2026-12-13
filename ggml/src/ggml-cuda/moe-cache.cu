@@ -12362,6 +12362,42 @@ static void moe_ring_arena_unpin(std::vector<std::pair<moe_expert_arena *, int>>
     pins.clear();
 }
 
+// the ring's waits, answered. A bare sync here sits in the driver while this session's hosted blocks wait for the
+// CPU rows that only a serving wait hands out, and the rows may be what the ring's own copies feed. The wait polls
+// an event of ours and serves the mailboxes meanwhile; an event (never the stream) keeps it off the session's pins,
+// which the ring drops itself below
+static void moe_ring_wait_stream(moe_cache_device & device, cudaStream_t copy) {
+    static thread_local cudaEvent_t ev[GGML_CUDA_MAX_DEVICES] = {};
+    const int d = device.logical >= 0 && device.logical < GGML_CUDA_MAX_DEVICES ? device.logical : 0;
+    if (!ev[d]) {
+        ggml_cuda_set_device(d);   // the event on the stream's device
+        if (cudaEventCreateWithFlags(&ev[d], cudaEventDisableTiming) != cudaSuccess || !ev[d]) {
+            (void) cudaGetLastError();
+            CUDA_CHECK(cudaStreamSynchronize(copy));
+            return;
+        }
+    }
+    if (cudaEventRecord(ev[d], copy) == cudaSuccess && ggml_cuda_moe_hosted_wait(nullptr, ev[d], d)) {
+        return;
+    }
+    (void) cudaGetLastError();
+    CUDA_CHECK(cudaStreamSynchronize(copy));
+}
+
+static void moe_ring_wait_event(moe_cache_device & device, cudaEvent_t done) {
+    if (!ggml_cuda_moe_hosted_wait(nullptr, done, device.logical)) {
+        CUDA_CHECK(cudaEventSynchronize(done));
+    }
+}
+
+// the ring's block of copies then the previous block's end, both answered
+static void moe_ring_wait(moe_cache_device & device, moe_ring_state & r) {
+    moe_ring_wait_stream(device, r.copy);
+    if (r.seq > 0) {
+        moe_ring_wait_event(device, r.done[(r.seq - 1) % moe_ring_state::P]);
+    }
+}
+
 // the plan dropped (generation starts, the zones go back): the slots held ahead are released
 static void moe_ring_ahead_cancel_locked(moe_cache_device & device) {
     if (device.ring) {
@@ -12381,10 +12417,7 @@ static void moe_ring_drain(moe_cache_device & device) {
     }
     moe_ring_state & r = *device.ring;
     ggml_cuda_set_device(device.logical);
-    CUDA_CHECK(cudaStreamSynchronize(r.copy));
-    if (r.seq > 0) {
-        CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
-    }
+    moe_ring_wait(device, r);
     moe_ring_arena_unpin(r.arena_pins_prev);
     moe_ring_arena_unpin(r.arena_pins);
 }
@@ -12496,10 +12529,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
     if (!base) {
         if (r.base) {
             // nothing may still copy into the zones or read them: they go back to the cache
-            CUDA_CHECK(cudaStreamSynchronize(r.copy));
-            if (r.seq > 0) {
-                CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
-            }
+            moe_ring_wait(*device, r);
             moe_ring_unpin(*session, r.pins_prev);
             moe_ring_unpin(*session, r.pins);
             moe_ring_arena_unpin(r.arena_pins_prev);
@@ -12918,10 +12948,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 const bool waited = !A.plan[idx].done;
                 // the previous block first (its copies, then its groups): its slots are the zone's room for this layer
                 const bool current = A.wait(lk, idx, [&] {
-                    CUDA_CHECK(cudaStreamSynchronize(r.copy));
-                    if (r.seq > 0) {
-                        CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
-                    }
+                    moe_ring_wait(*device, r);
                     moe_ring_arena_unpin(r.arena_pins_prev);
                 });
                 r.ahead_wait_us += waited ? (double) (ggml_time_us() - t0) : 0.0;
@@ -12994,10 +13021,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         if (!full.empty()) {
             // the zone is full of the previous block's slots: wait for that block (its copies, then its groups), free
             // them and take again (the zone holds 2.5 layers' absent experts; a shape's layers in a row can exceed it)
-            CUDA_CHECK(cudaStreamSynchronize(r.copy));
-            if (r.seq > 0) {
-                CUDA_CHECK(cudaEventSynchronize(r.done[(r.seq - 1) % moe_ring_state::P]));
-            }
+            moe_ring_wait(*device, r);
             moe_ring_arena_unpin(r.arena_pins_prev);
             std::lock_guard<std::mutex> lock(session.mu);
             for (const auto & f : full) {
