@@ -13232,11 +13232,16 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
 #if defined(GGML_USE_HIP)
         // the mapping is pageable: the runtime stages such a copy on the SDMA ring, whose one
         // lane it can then hold for good (every later DMA of the device queues behind it)
-        if (src_row[p.e] || !ggml_cuda_host_copy_bounce(dst, 0, from, 0, run_bytes, 1, r.copy))
-#endif
-        {
+        if (src_row[p.e]) {
             CUDA_CHECK(cudaMemcpyAsync(dst, from, run_bytes, cudaMemcpyHostToDevice, r.copy));
+        } else if (!ggml_cuda_host_copy_bounce(dst, 0, from, 0, run_bytes, 1, r.copy)) {
+            // a mapping's row the bounce declined to take: in pieces, never one copy whose staging lane the ring
+            // would hold for good against every later DMA of the device
+            ggml_cuda_host_copy_pageable(dst, from, run_bytes, r.copy);
         }
+#else
+        CUDA_CHECK(cudaMemcpyAsync(dst, from, run_bytes, cudaMemcpyHostToDevice, r.copy));
+#endif
         if (bytes < stride) {
             CUDA_CHECK(cudaMemsetAsync(dst + bytes, 0, stride - bytes, r.copy));
         }

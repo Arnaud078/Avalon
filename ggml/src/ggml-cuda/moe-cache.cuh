@@ -64,6 +64,9 @@ bool ggml_cuda_moe_hosted_waiting(int device);
 // copy stayed with cudaMemcpyAsync (small, or the source pinned)
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
                                 size_t width, size_t height, void * stream);
+// a pageable source the bounce could not take: queued in pieces of at most the size ROCm copies by a kernel
+// already, so the copy never holds an SDMA lane that every later DMA of the device queues behind
+void ggml_cuda_host_copy_pageable(void * dst, const void * src, size_t size, void * stream);
 #endif
 
 // Prefill: the table of expert addresses of a prefetched MUL_MAT_ID weight (one per expert: its entry in the cache,

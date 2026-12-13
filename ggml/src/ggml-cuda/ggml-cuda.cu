@@ -3860,6 +3860,25 @@ static void ggml_cuda_host_bounce_wait(cudaEvent_t event) {
     }
 }
 
+// a pageable source that stayed with cudaMemcpyAsync (the bounce declined: a capturing stream, no pinned memory left):
+// queue it in pieces of at most ggml_cuda_host_copy_kernel_min, the size ROCm copies by a kernel already. One large
+// async copy of a mapping is staged on the SDMA ring and can hold its lane for good, and every later DMA of the
+// device queues behind it (the 16k-ctx freeze)
+void ggml_cuda_host_copy_pageable(void * dst, const void * src, size_t size, void * stream_v) {
+    cudaStream_t stream = (cudaStream_t) stream_v;
+    if (!ggml_cuda_host_ptr_pageable(src)) {
+        CUDA_CHECK(cudaMemcpyAsync(dst, src, size, cudaMemcpyHostToDevice, stream));
+        return;
+    }
+    char *       d = (char *) dst;
+    const char * s = (const char *) src;
+    for (size_t off = 0; off < size; ) {
+        const size_t n = std::min(size - off, ggml_cuda_host_copy_kernel_min);
+        CUDA_CHECK(cudaMemcpyAsync(d + off, s + off, n, cudaMemcpyHostToDevice, stream));
+        off += n;
+    }
+}
+
 // copies rows of 'width' bytes (strided in src and dst) from pageable host memory; true when done.
 // Small copies stay with cudaMemcpyAsync, whose staged path returns
 bool ggml_cuda_host_copy_bounce(char * dst, size_t dpitch, const char * src, size_t spitch,
@@ -4024,8 +4043,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                                    cuda_ctx->stream())) {
         return;
     }
-#endif
+    ggml_cuda_host_copy_pageable((char *) tensor->data + offset, data, size, cuda_ctx->stream());
+#else
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+#endif
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
