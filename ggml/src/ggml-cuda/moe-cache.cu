@@ -11796,6 +11796,12 @@ static long long moe_hosted_wait_abort_ms() {
 // thread outside the wait holds that state's session mutex - the mutex the fill worker and the cache's
 // own paths need, which is how the dual-GPU crawl looked from the inside. n_st == 0 (the hosted server
 // serves, the waiter only polls): the states are named from the registry instead.
+// The runlist budget of the card, counted here rather than at ring init: the tree creates its copy, fill
+// and hosted streams after the cache is up, so the count at init (2 compute) is not the count that can
+// oversubscribe the runlist (12 compute + 3 SDMA measured on a 2-card gfx1030 boot on 22 Dec, with
+// GPU_MAX_HW_QUEUES=2 in the environment - the variable does not limit what the tree creates). The guard
+// that warns about it has to count at the time a wait runs past its bound, which is when it matters.
+static void moe_cache_count_kfd_queues(int & compute, int & sdma);
 static void moe_hosted_wait_stuck(const std::chrono::steady_clock::time_point t_wait,
                                   std::chrono::steady_clock::time_point & next_dump, const char * what,
                                   moe_hosted_state * const * sts, const int * owned, int n_st) {
@@ -11820,6 +11826,8 @@ static void moe_hosted_wait_stuck(const std::chrono::steady_clock::time_point t_
         // stream, which is the cycle (the compute stream cannot reach that event while its kernels wait
         // for the copies this stream is holding back); ready here means the copies are all issued and the
         // stuck work is the compute stream's own
+        int compute = -1, sdma = -1;
+        moe_cache_count_kfd_queues(compute, sdma);
         const char * ring = "no ring";
         if (s->device->ring_copy_stream) {
             const cudaError_t q = cudaStreamQuery(s->device->ring_copy_stream);
@@ -11828,10 +11836,10 @@ static void moe_hosted_wait_stuck(const std::chrono::steady_clock::time_point t_
                    q == cudaErrorNotReady ? "the ring's copy stream has copies queued" : hipGetErrorName(q);
         }
         MOE_CACHE_LOG("[moe-cache]   CUDA%d served %u, published h %u m %u, launches unserved %u, serve lock %s, "
-                "session mutex %s, queue wedged %d, %s\n",
+                "session mutex %s, queue wedged %d, %s, runlist %d compute + %d SDMA queues (budget 8 on gfx1030)\n",
                 s->device->physical, s->last_seq, h_seq, m_seq, pending,
                 mine ? "mine" : "another thread's", session_lock.owns_lock() ? "free" : "held elsewhere",
-                (int) s->device->dead.load(), ring);
+                (int) s->device->dead.load(), ring, compute, sdma);
     };
     if (n_st > 0) {
         for (int k = 0; k < n_st; k++) {
