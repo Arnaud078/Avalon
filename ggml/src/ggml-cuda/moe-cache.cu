@@ -1813,6 +1813,9 @@ static bool moe_cache_zone_busy(moe_cache_device & device, const char * operatio
 static void moe_cache_give_record(moe_cache_device & device);
 static bool moe_cache_give_wait(moe_cache_session & session, moe_cache_device & device,
                                 std::unique_lock<std::mutex> & lock, const char * operation);
+// A wait for the GPU that served the hosted MoE's CPU rows and still never finished, counted whether or
+// not the logging is on (ggml_cuda_moe_hosted_wait; printed on the zones line below).
+static std::atomic<unsigned long long> g_hosted_wait_timeouts{0};
 
 static size_t moe_cache_growth_capacity(size_t capacity, size_t required) {
     if (capacity >= required) {
@@ -4568,12 +4571,14 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.contention_bypasses);
 
     MOE_CACHE_LOG("[moe-cache] CUDA%d zones: waited %llu us for the moves to land (avg %llu, max %llu), "
-            "drain timeouts %llu, idle timeouts %llu, declines %llu (give-back %llu), backoff left %d\n",
+            "drain timeouts %llu, idle timeouts %llu, declines %llu (give-back %llu), backoff left %d, "
+            "hosted waits timed out %llu\n",
             device.physical, (unsigned long long) device.zone_wait_us,
             (unsigned long long) (device.zone_wait_us / std::max<uint64_t>(1, device.zone_lends)),
             (unsigned long long) device.zone_wait_max_us, (unsigned long long) device.zone_timeouts,
             (unsigned long long) device.idle_timeouts, (unsigned long long) device.zone_declines,
-            (unsigned long long) device.give_declines, device.stall_backoff);
+            (unsigned long long) device.give_declines, device.stall_backoff,
+            g_hosted_wait_timeouts.load(std::memory_order_relaxed));
     size_t zone_slots = 0;
     int zone_pools = 0;
     for (const auto & pool_ptr : device.pools) {
@@ -11757,6 +11762,100 @@ static void moe_hosted_server_loop() {
     }
 }
 
+// The bound of the wait for a GPU that has hosted MoE blocks published (GGML_CUDA_MOE_HOSTED_WAIT_MS,
+// 120000 ms; 0 = the unbounded wait of before). Ending it is not on the table: a published block spins
+// on the host's answer, so a wait that gives up loses the request the same way a wait that never ends
+// does - what the bound ends is the *silence*. A whole 8128-token prefill batch is legitimately a
+// minute or two of this wait, so the bound sits above that, and the state is printed again every bound
+// after that so a stuck wait shows whether anything moved between two dumps.
+static long long moe_hosted_wait_bound_ms() {
+    static const long long ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_HOSTED_WAIT_MS");
+        return env ? atoll(env) : 120000;
+    }();
+    return ms;
+}
+
+// Past this much waiting, take the process down instead of spinning (GGML_CUDA_MOE_HOSTED_WAIT_ABORT_MS,
+// 300000 ms; 0 = never). A server that answers nothing and logs nothing is indistinguishable from a slow
+// model from outside; the restart costs the request in flight and saves every one after it. It is also
+// the only way out of the cycle this wait can sit in: the ring's copy stream waits for an event of the
+// compute stream, and the compute stream's kernels wait for copies that stream is gating - no host-side
+// action breaks a dependency the driver has already been told about, and the process is the only thing
+// that can be unwound (the container's Restart=always then brings the service back).
+static long long moe_hosted_wait_abort_ms() {
+    static const long long ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_HOSTED_WAIT_ABORT_MS");
+        return env ? atoll(env) : 300000;
+    }();
+    return ms;
+}
+
+// What the wait is stuck on, once per bound: every hosted state's published sequence against what has
+// been served, whether the waiter owns the state's serve lock or another thread does, and whether a
+// thread outside the wait holds that state's session mutex - the mutex the fill worker and the cache's
+// own paths need, which is how the dual-GPU crawl looked from the inside. n_st == 0 (the hosted server
+// serves, the waiter only polls): the states are named from the registry instead.
+static void moe_hosted_wait_stuck(const std::chrono::steady_clock::time_point t_wait,
+                                  std::chrono::steady_clock::time_point & next_dump, const char * what,
+                                  moe_hosted_state * const * sts, const int * owned, int n_st) {
+    const long long bound_ms = moe_hosted_wait_bound_ms();
+    if (bound_ms <= 0) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_dump) {
+        return;
+    }
+    next_dump = now + std::chrono::milliseconds(bound_ms);
+    const long long waited = std::chrono::duration_cast<std::chrono::milliseconds>(now - t_wait).count();
+    g_hosted_wait_timeouts.fetch_add(1, std::memory_order_relaxed);
+    MOE_CACHE_LOG("[moe-cache] hosted wait stuck: %s has not finished in %lld ms\n", what, waited);
+    const auto tell = [&](moe_hosted_state * s, bool mine) {
+        const uint32_t h_seq = __atomic_load_n(&s->h_mail->seq, __ATOMIC_ACQUIRE);
+        const uint32_t m_seq = s->m_mail ? __atomic_load_n(&s->m_mail->seq, __ATOMIC_ACQUIRE) : 0;
+        const uint32_t pending = __atomic_load_n(&s->server_pending, __ATOMIC_RELAXED);
+        std::unique_lock<std::mutex> session_lock(s->session->mu, std::try_to_lock);
+        // the ring's own copy stream: notReady here means it is gated behind an event of the compute
+        // stream, which is the cycle (the compute stream cannot reach that event while its kernels wait
+        // for the copies this stream is holding back); ready here means the copies are all issued and the
+        // stuck work is the compute stream's own
+        const char * ring = "no ring";
+        if (s->device->ring_copy_stream) {
+            const cudaError_t q = cudaStreamQuery(s->device->ring_copy_stream);
+            (void) cudaGetLastError();
+            ring = q == cudaSuccess ? "the ring's copy stream is empty" :
+                   q == cudaErrorNotReady ? "the ring's copy stream has copies queued" : hipGetErrorName(q);
+        }
+        MOE_CACHE_LOG("[moe-cache]   CUDA%d served %u, published h %u m %u, launches unserved %u, serve lock %s, "
+                "session mutex %s, queue wedged %d, %s\n",
+                s->device->physical, s->last_seq, h_seq, m_seq, pending,
+                mine ? "mine" : "another thread's", session_lock.owns_lock() ? "free" : "held elsewhere",
+                (int) s->device->dead.load(), ring);
+    };
+    if (n_st > 0) {
+        for (int k = 0; k < n_st; k++) {
+            tell(sts[k], owned[k] != 0);
+        }
+    } else {
+        std::lock_guard<std::mutex> lock(g_hosted_mu);
+        for (auto & entry : g_hosted) {
+            if (entry.second) {
+                tell(entry.second.get(), false);   // the hosted server's states: the waiter never owns them
+            }
+        }
+    }
+    const long long abort_ms = moe_hosted_wait_abort_ms();
+    if (abort_ms > 0 && waited >= abort_ms) {
+        MOE_CACHE_LOG("[moe-cache] the hosted wait has not ended in %lld ms: restarting the process rather than "
+                "spinning for nothing\n", waited);
+        fflush(stderr);
+        fflush(stdout);
+        abort();
+    }
+}
+
+
 bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) {
     cudaStream_t stream = (cudaStream_t) stream_ptr;
     cudaEvent_t event = (cudaEvent_t) event_ptr;
@@ -11795,6 +11894,8 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
             g_srv_waiters.fetch_add(1, std::memory_order_acq_rel);
         }
         g_srv_cv.notify_one();
+        const auto t_wait = std::chrono::steady_clock::now();
+        auto next_dump = t_wait + std::chrono::milliseconds(moe_hosted_wait_bound_ms());
         for (;;) {
             const cudaError_t done = event ? cudaEventQuery(event) : stream_end ? cudaEventQuery(stream_end) : cudaStreamQuery(stream);
             if (done != cudaErrorNotReady) {
@@ -11815,6 +11916,9 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
                 }
                 return true;
             }
+            moe_hosted_wait_stuck(t_wait, next_dump,
+                    event ? "an event (a hosted block's answer)" : "a stream with the hosted server serving",
+                    nullptr, nullptr, 0);
 #if defined(__x86_64__)
             __builtin_ia32_pause();
 #endif
@@ -11842,6 +11946,12 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
     }
     moe_hosted_state * st = sts[0];
     const bool tl_on = !st->tl_host.empty();
+    const auto t_wait = std::chrono::steady_clock::now();
+    auto next_dump = t_wait + std::chrono::milliseconds(moe_hosted_wait_bound_ms());
+    int owned[max_states];
+    for (int k = 0; k < n_st; k++) {
+        owned[k] = serving[k].owns_lock() ? 1 : 0;
+    }
     for (;;) {
         const int64_t tq = tl_on ? moe_tl_now_ns() : 0;
         const cudaError_t done = event ? cudaEventQuery(event) : stream_end ? cudaEventQuery(stream_end) : cudaStreamQuery(stream);
@@ -11877,6 +11987,12 @@ bool ggml_cuda_moe_hosted_wait(void * stream_ptr, void * event_ptr, int device) 
                 served = true;
             }
         }
+        for (int k = 0; k < n_st; k++) {
+            owned[k] = serving[k].owns_lock() ? 1 : 0;
+        }
+        moe_hosted_wait_stuck(t_wait, next_dump,
+                event ? "an event (the prompt ring's copy)" : "a stream, serving the hosted blocks",
+                sts, owned, n_st);
         if (served) {
             continue;
         }
@@ -12800,17 +12916,26 @@ static void moe_ring_wait_stream(moe_cache_device & device, cudaStream_t copy) {
     CUDA_CHECK(cudaStreamSynchronize(copy));
 }
 
-static void moe_ring_wait_event(moe_cache_device & device, cudaEvent_t done) {
+// Which wait it is, for the log of a wait that ran past the bound (a freeze that is not explained is a
+// freeze that comes back).
+static void moe_ring_wait_event(moe_cache_device & device, cudaEvent_t done, const char * site) {
+    const auto t0 = std::chrono::steady_clock::now();
     if (!ggml_cuda_moe_hosted_wait(nullptr, done, device.logical)) {
         CUDA_CHECK(cudaEventSynchronize(done));
+    }
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    if (ms >= moe_hosted_wait_bound_ms()) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d the ring's wait for its previous block ended at %s after %lld ms\n",
+                device.physical, site, ms);
     }
 }
 
 // the ring's block of copies then the previous block's end, both answered
-static void moe_ring_wait(moe_cache_device & device, moe_ring_state & r) {
+static void moe_ring_wait(moe_cache_device & device, moe_ring_state & r, const char * site) {
     moe_ring_wait_stream(device, r.copy);
     if (r.seq > 0) {
-        moe_ring_wait_event(device, r.done[(r.seq - 1) % moe_ring_state::P]);
+        moe_ring_wait_event(device, r.done[(r.seq - 1) % moe_ring_state::P], site);
     }
 }
 
@@ -12833,7 +12958,7 @@ static void moe_ring_drain(moe_cache_device & device) {
     }
     moe_ring_state & r = *device.ring;
     ggml_cuda_set_device(device.logical);
-    moe_ring_wait(device, r);
+    moe_ring_wait(device, r, "the zone went back");
     moe_ring_arena_unpin(r.arena_pins_prev);
     moe_ring_arena_unpin(r.arena_pins);
 }
@@ -12946,7 +13071,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
     if (!base) {
         if (r.base) {
             // nothing may still copy into the zones or read them: they go back to the cache
-            moe_ring_wait(*device, r);
+            moe_ring_wait(*device, r, "the zones were lent out");   // no graph is being captured here
             moe_ring_unpin(*session, r.pins_prev);
             moe_ring_unpin(*session, r.pins);
             moe_ring_arena_unpin(r.arena_pins_prev);
@@ -13365,7 +13490,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
                 const bool waited = !A.plan[idx].done;
                 // the previous block first (its copies, then its groups): its slots are the zone's room for this layer
                 const bool current = A.wait(lk, idx, [&] {
-                    moe_ring_wait(*device, r);
+                    moe_ring_wait(*device, r, "the previous block, ahead of a copy run");
                     moe_ring_arena_unpin(r.arena_pins_prev);
                 });
                 r.ahead_wait_us += waited ? (double) (ggml_time_us() - t0) : 0.0;
@@ -13438,7 +13563,7 @@ int ggml_cuda_moe_ring_block(ggml_backend_cuda_context & ctx, ggml_cgraph * cgra
         if (!full.empty()) {
             // the zone is full of the previous block's slots: wait for that block (its copies, then its groups), free
             // them and take again (the zone holds 2.5 layers' absent experts; a shape's layers in a row can exceed it)
-            moe_ring_wait(*device, r);
+            moe_ring_wait(*device, r, "room in a full zone");
             moe_ring_arena_unpin(r.arena_pins_prev);
             std::lock_guard<std::mutex> lock(session.mu);
             for (const auto & f : full) {
