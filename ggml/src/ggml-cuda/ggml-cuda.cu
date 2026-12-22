@@ -1117,6 +1117,11 @@ struct ggml_backend_cuda_buffer_context {
 
     ~ggml_backend_cuda_buffer_context() {
         if (moe_cache_session && ggml_moe_cache.give_back) {
+            // the cache re-lends the range at once: the prompt ring's copies of the freed graph may
+            // still read these entries, a stale read faults the GPU. The gate is an event on the
+            // ring's own copy stream, recorded and checked in the cache (moe_cache_give_record): a
+            // whole-device sync here waited for everything on the card, including a graph spinning
+            // for hosted CPU rows that only a thread holding the cache's mutex can serve
             ggml_moe_cache.give_back(moe_cache_session, moe_cache_backend, dev_ptr);
         } else if (owned) {
             CUDA_CHECK(cudaFree(dev_ptr));

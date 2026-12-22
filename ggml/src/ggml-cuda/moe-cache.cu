@@ -697,6 +697,21 @@ struct moe_cache_device {
     cudaStream_t compute_stream = nullptr;
     ggml_backend_cuda_context * backend_ctx = nullptr; // the context of the scheduler that created the session
     cudaStream_t fill_stream = nullptr;                // the fill worker's stream, created and dispatched before sizing
+    // The zone moves (a lend, a borrow, a KV row change) drain their copies with the session's mutex
+    // RELEASED and bounded in time (moe_cache_zone_drain), and a range given back is not re-lent until
+    // the readers of the graph that owned it are done (moe_cache_give_record / moe_cache_give_wait).
+    // Held under that mutex, the legacy-stream sync waits for the *whole card* while the fill worker and
+    // the hosted-plan server both need the same mutex: the card's graph waits for its hosted CPU rows,
+    // the rows are served by that server. On two cards it is worse (one backend's graph waits for the
+    // other's output): the dual-GPU crawl, 530 tokens in 519 s with zero GPU and zero CPU.
+    cudaEvent_t zone_ev = nullptr;    // recorded on the zone (legacy) stream before a drain: pollable, so the mutex can go
+    cudaEvent_t give_ev = nullptr;    // recorded at give back / restore on the prompt ring's copy stream
+    bool give_pending = false;        // that event not seen done: the range is not safe to lend again
+    bool zone_op = false;             // entries of this device are between their move and the bookkeeping of the loan
+    int stall_backoff = 0;            // lend/borrow calls to decline after an idle wait timed out
+    cudaStream_t ring_copy_stream = nullptr;   // the prompt ring's copy stream, set with the ring (moe_cache_ring_zone)
+    uint64_t zone_timeouts = 0, idle_timeouts = 0, give_declines = 0, zone_declines = 0;
+    uint64_t zone_wait_us = 0, zone_wait_max_us = 0;
     std::vector<char *> owned_regions;    // extra regions this device allocated itself (tests)
 
     // seating of the chunks ggml-alloc announced (moe_cache_plan_borrows): the pool of each
@@ -1696,6 +1711,108 @@ static bool moe_cache_cuda_ok(
     return false;
 }
 
+// GGML_CUDA_MOE_SYNC_TIMEOUT_MS: the bound of the setup paths' zone sync (the preload and its settle),
+// 0 (the default) = the unbounded wait of before. Those paths hold no lock and wait for the cache's own
+// copies of a freshly read model, which can legitimately run for tens of seconds on a cold disk; the
+// cycle that froze the server (a drain under the session's mutex) cannot happen there.
+static long long moe_cache_sync_timeout_ms() {
+    static const long long ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_SYNC_TIMEOUT_MS");
+        return env ? atoll(env) : 0;
+    }();
+    return ms;
+}
+
+// GGML_CUDA_MOE_DRAIN_TIMEOUT_MS: the bound of a zone drain in the graph path (a lend, a borrow, a KV
+// row change), 60000 ms. The legacy stream's event waits for the whole card, and on a 240k-token
+// context a card legitimately busy with an 8000-token prefill batch does not answer for tens of
+// seconds: a 5000 ms bound fired on a healthy dual boot on 21 Dec and, because a timeout used to mark
+// the device dead, turned a slow copy into "the cache can lend 0 MiB", a 0.5 t/s prompt and a request
+// that died on a fallback allocation the full card could not make. The bound is there for the case
+// that never ends at all, so it has to sit far above the busy-but-fine case.
+static long long moe_cache_drain_timeout_ms() {
+    static const long long ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_DRAIN_TIMEOUT_MS");
+        return env ? atoll(env) : 60000;
+    }();
+    return ms;
+}
+
+// GGML_CUDA_MOE_GIVE_TIMEOUT_MS: how long a lend or a borrow waits for the prompt ring's copies of a
+// range that was just given back, 15000 ms. Those are PCIe copies of tens of ms; the bound is for the
+// ring that stopped draining, which is the case the gate exists for.
+static long long moe_cache_give_timeout_ms() {
+    static const long long ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_GIVE_TIMEOUT_MS");
+        return env ? atoll(env) : 15000;
+    }();
+    return ms;
+}
+
+// The zone stream's sync, bounded in time: the queue can wedge (a copy that never lands,
+// usually after a page fault), and an unbounded wait there freezes the whole server. A
+// timeout marks the device dead, so the next entry point fails instead of hanging.
+// The setup paths only (preload, its settle): they hold no lock, so the whole-device wait of
+// before is safe there. The scheduler's paths drain with the lock released (moe_cache_zone_drain).
+static bool moe_cache_sync_zone(moe_cache_device & device, const char * operation) {
+    const long long timeout_ms = moe_cache_sync_timeout_ms();
+
+    if (device.dead.load()) {
+        return false;
+    }
+
+    if (timeout_ms > 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            const cudaError_t state = cudaStreamQuery(moe_cache_zone_stream);
+            if (state == cudaSuccess) {
+                return true;
+            }
+            if (state != cudaErrorNotReady) {
+                moe_cache_cuda_ok(device, state, operation, true);
+                return false;
+            }
+            if (std::chrono::steady_clock::now() > deadline) {
+                device.dead.store(true);
+                MOE_CACHE_LOG("[moe-cache] CUDA%d %s failed: the zone stream did not drain in %lld ms\n",
+                        device.physical, operation, timeout_ms);
+                return false;
+            }
+            if (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+#if defined(__x86_64__)
+                __builtin_ia32_pause();
+#endif
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
+    }
+
+    const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
+    if (error != cudaSuccess) {
+        moe_cache_cuda_ok(device, error, operation, true);
+    }
+    return error == cudaSuccess;
+}
+
+
+// The zone-drain helpers (see the block above moe_cache_lend): the KV row change and the admissions
+// need them before the lending code that defines them.
+enum moe_idle { MOE_IDLE_NO_PREFETCH, MOE_IDLE_NO_FILLS };
+
+static bool moe_cache_wait_query(moe_cache_device & device, const char * operation,
+                                 cudaEvent_t ev, cudaStream_t stream, long long timeout_ms, bool kill);
+static void moe_cache_zone_events(moe_cache_device & device);
+static bool moe_cache_zone_drain(moe_cache_session & session, moe_cache_device & device,
+                                 std::unique_lock<std::mutex> & lock, const char * operation);
+static int  moe_cache_stall_backoff();
+static bool moe_cache_wait_idle(moe_cache_session & session, moe_cache_device & device,
+                                std::unique_lock<std::mutex> & lock, const char * operation, moe_idle what);
+static bool moe_cache_zone_busy(moe_cache_device & device, const char * operation);
+static void moe_cache_give_record(moe_cache_device & device);
+static bool moe_cache_give_wait(moe_cache_session & session, moe_cache_device & device,
+                                std::unique_lock<std::mutex> & lock, const char * operation);
 
 static size_t moe_cache_growth_capacity(size_t capacity, size_t required) {
     if (capacity >= required) {
@@ -2209,14 +2326,15 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         } else {
             std::unique_lock<std::mutex> lock(session->mu);
             session->cv.wait(lock, [&] {
-                return session->stopping || device->dead.load() || device->rewarm_bulk_pending ||
-                    !device->queue.empty() || (device->pregate_window && device->pg_next < device->pg_cands.size());
+                return session->stopping || device->dead.load() ||
+                    (!device->zone_op && (device->rewarm_bulk_pending || !device->queue.empty() ||
+                        (device->pregate_window && device->pg_next < device->pg_cands.size())));
             });
             if ((session->stopping || device->dead.load()) &&
                 device->queue.empty()) {
                 break;
             }
-            if (device->rewarm_bulk_pending) {
+            if (device->rewarm_bulk_pending && !device->zone_op) {
                 // the restoration at once: this thread waits for its copies, never the one serving the hosted MoE's
                 // plans (the GPU spins in a kernel for its plan: a wait there for the fill stream never ended on an RTX
                 // 4090 after a prompt of 131k at -ub 27648)
@@ -4449,6 +4567,13 @@ static void moe_cache_log_stats(moe_cache_device & device) {
             device.dedicated_down_mmv_dispatches,
             device.contention_bypasses);
 
+    MOE_CACHE_LOG("[moe-cache] CUDA%d zones: waited %llu us for the moves to land (avg %llu, max %llu), "
+            "drain timeouts %llu, idle timeouts %llu, declines %llu (give-back %llu), backoff left %d\n",
+            device.physical, (unsigned long long) device.zone_wait_us,
+            (unsigned long long) (device.zone_wait_us / std::max<uint64_t>(1, device.zone_lends)),
+            (unsigned long long) device.zone_wait_max_us, (unsigned long long) device.zone_timeouts,
+            (unsigned long long) device.idle_timeouts, (unsigned long long) device.zone_declines,
+            (unsigned long long) device.give_declines, device.stall_backoff);
     size_t zone_slots = 0;
     int zone_pools = 0;
     for (const auto & pool_ptr : device.pools) {
@@ -4868,6 +4993,15 @@ static void moe_cache_free_device(moe_cache_device & device) {
         cudaStreamDestroy(device.compute_stream);
         device.compute_stream = nullptr;
     }
+    for (cudaEvent_t ev : { device.zone_ev, device.give_ev }) {
+        if (ev) {
+            cudaEventDestroy(ev);
+        }
+    }
+    device.zone_ev = nullptr;
+    device.give_ev = nullptr;
+    device.give_pending = false;
+    device.ring_copy_stream = nullptr;
     for (char * region : device.owned_regions) {
         cudaFree(region);
     }
@@ -5173,6 +5307,9 @@ static bool moe_cache_enqueue_locked(
         bool & wake_worker, bool allow_eviction, bool rewarm, bool pregate, uint16_t freq, bool contest) {
     GGML_UNUSED(expert_size);   // the entry: pool.expert_size
     const moe_cache_key key{host_base, expert};
+    if (device.zone_op) {
+        return false;   // a zone move is in flight: no slot may be taken while it is (moe_cache_zone_busy)
+    }
     if (device.deferring && !rewarm && !pregate) {
         moe_cache_defer_add(device, pool_index, key, freq, contest);
         return false;
@@ -5418,8 +5555,8 @@ static bool moe_cache_rewarm_bulk_on() {
 
 static void moe_cache_rewarm_bulk_locked(moe_cache_session & session, moe_cache_device & device,
                                          std::unique_lock<std::mutex> & lock) {
-    if (!device.rewarm_active || !device.fill_stream || session.stopping || device.dead.load()) {
-        return;
+    if (!device.rewarm_active || !device.fill_stream || session.stopping || device.dead.load() || device.zone_op) {
+        return;   // mid zone move: the slots the restoration would take are not stable
     }
     const auto pinned = [&](const void * source, size_t bytes) {
         const uintptr_t src = (uintptr_t) source;
@@ -5748,7 +5885,6 @@ static void moe_cache_invalidate(const void * base, size_t size) {
         moe_cache_invalidate_session(*session, base, size);
     }
 }
-
 static size_t moe_cache_trim_session(
         moe_cache_session & session, int physical_device) {
     moe_cache_device * selected = nullptr;
@@ -6904,8 +7040,11 @@ static void moe_cache_kv_set_rows(void * opaque, int64_t rows) {
             device.pregate_window = false;
             device.pg_cands.clear();
             device.pg_next = 0;
-            session->idle_cv.wait(lock, [&] { return !device.pg_busy; });
-            session->idle_cv.wait(lock, [&] { return device.queue.empty() && !device.inflight; });
+            if (!moe_cache_wait_idle(*session, device, lock, "KV rows", MOE_IDLE_NO_PREFETCH) ||
+                moe_cache_zone_busy(device, "KV rows") ||
+                !moe_cache_wait_idle(*session, device, lock, "KV rows", MOE_IDLE_NO_FILLS)) {
+                continue;   // the rows are asked for again on a later call, the entries stay where they are
+            }
             moe_cache_rewarm_stop_locked(device);
             moe_hosted_unpin_session(*session, &device);
         }
@@ -6920,9 +7059,14 @@ static void moe_cache_kv_set_rows(void * opaque, int64_t rows) {
             }
         }
         if (take) {
-            const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
-            if (error != cudaSuccess) {
-                moe_cache_cuda_ok(device, error, "KV evacuation", true);   // the bookkeeping points at the copies
+            // the rows the copies move into are ours until they land, and the wait lets go of the mutex (B)
+            moe_cache_zone_events(device);
+            device.zone_op = true;
+            const bool drained = moe_cache_zone_drain(*session, device, lock, "KV evacuation");
+            device.zone_op = false;
+            session->cv.notify_all();   // the fills the move held back
+            if (!drained) {
+                continue;   // kv_end_rows stays as it was; the device is dying, nothing else to do
             }
             device.kv_takes++;
         } else {
@@ -7108,6 +7252,9 @@ static int moe_cache_prefill_residents(void * opaque, void * backend, const ggml
     if (session->stopping || session->dormant || device->dead.load() || !device->budget_ready) {
         return 0;
     }
+    if (device->zone_op) {
+        return -1;   // a zone move is in flight: reading a row in place could read a moving entry
+    }
     const moe_cache_layer * layer = moe_cache_layer_of(*device, w->data);
     const int pool_index = moe_cache_pool_of(*device, w->data);
     const int role = moe_cache_role_of_name(w->name);
@@ -7283,6 +7430,206 @@ const uint64_t * ggml_cuda_moe_prefill_table(const void * w_data) {
     return w_data && w_data == g_prefill_table_w ? g_prefill_table : nullptr;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Landing the copies of a zone move (a lend's prefetch zones, a borrowed compute buffer, a KV row
+// change): the plan is recorded in the pools, the copies are issued on the zone (legacy) stream, and
+// they must land before the memory is handed over. Two rules, both learned from a frozen server:
+//
+//   * the drain is bounded (GGML_CUDA_MOE_DRAIN_TIMEOUT_MS, 5000; 0 = the unbounded wait of before):
+//     a copy that never lands used to stop the whole server, silently - no log line, no GPU, no CPU.
+//   * the drain runs with the session's mutex RELEASED. cudaStreamSynchronize of the legacy stream
+//     waits for the whole card, not for the copies it was asked about; the fill worker needs that
+//     mutex to retire a fill (moe_cache_worker) and the hosted-plan server needs it to serve the CPU
+//     rows the card's own graph is waiting for (ggml_cuda_moe_hosted_wait). With two cards, one
+//     backend's graph also waits for the other's output, so neither card goes idle: that was the
+//     dual-GPU crawl. zone_op keeps admissions, restorations and other zone passes off the device for
+//     the duration, so the entries being moved cannot be touched while the lock is let go.
+
+// false on timeout or a real CUDA error. `kill` says whether a timeout takes the device out of
+// service: the graph paths pass false, because a card that is merely busy for a minute is not a dead
+// card, and a dead card cannot lend - which on a fully lent card is the request's death, not a
+// recovery. A real CUDA error still retires the device (moe_cache_cuda_ok).
+static bool moe_cache_wait_query(moe_cache_device & device, const char * operation,
+                                 cudaEvent_t ev, cudaStream_t stream, long long timeout_ms, bool kill) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto deadline = t0 + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const cudaError_t state = ev ? cudaEventQuery(ev) : cudaStreamQuery(stream);
+        if (state == cudaSuccess) {
+            (void) cudaGetLastError();   // the notReady of the polls before it is sticky: the caller's checks must not read it
+            return true;
+        }
+        if (state != cudaErrorNotReady) {
+            moe_cache_cuda_ok(device, state, operation, true);
+            return false;
+        }
+        if (timeout_ms > 0 && std::chrono::steady_clock::now() > deadline) {
+            device.zone_timeouts++;
+            if (kill) {
+                device.dead.store(true);
+            }
+            MOE_CACHE_LOG("[moe-cache] CUDA%d %s: the zone copies did not land in %lld ms (%s)\n",
+                    device.physical, operation, timeout_ms, kill ? "device retired" : "card still busy, declining");
+            return false;
+        }
+        if (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+#if defined(__x86_64__)
+            __builtin_ia32_pause();
+#endif
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+}
+
+// The two events of the device, made once (an event takes no hardware queue, unlike the private
+// stream the comment at moe_cache_zone_stream turned down): the drain's, and the give-back gate's.
+static void moe_cache_zone_events(moe_cache_device & device) {
+    ggml_cuda_set_device(device.logical);
+    if (!device.zone_ev && cudaEventCreateWithFlags(&device.zone_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        device.zone_ev = nullptr;
+    }
+    if (!device.give_ev && cudaEventCreateWithFlags(&device.give_ev, cudaEventDisableTiming) != cudaSuccess) {
+        (void) cudaGetLastError();
+        device.give_ev = nullptr;
+    }
+}
+
+// The copies a zone move issued, landed. The caller holds the session's lock; it is released for the
+// wait and owned again on return. false: the copies never landed (the device is dead), and the caller
+// must decline the loan - the pools keep the entries they moved, they are simply not lent.
+static bool moe_cache_zone_drain(moe_cache_session & session, moe_cache_device & device,
+                                 std::unique_lock<std::mutex> & lock, const char * operation) {
+    if (device.dead.load()) {
+        return false;
+    }
+    const long long timeout_ms = moe_cache_drain_timeout_ms();
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok;
+    if (device.zone_ev && cudaEventRecord(device.zone_ev, moe_cache_zone_stream) == cudaSuccess) {
+        lock.unlock();
+        ok = moe_cache_wait_query(device, operation, device.zone_ev, nullptr, timeout_ms, false);
+        lock.lock();
+    } else {
+        // no event to poll: the zone stream's query, still with the lock released
+        lock.unlock();
+        ok = moe_cache_wait_query(device, operation, nullptr, moe_cache_zone_stream, timeout_ms, false);
+        lock.lock();
+    }
+    if (!ok && !device.dead.load()) {
+        device.stall_backoff = moe_cache_stall_backoff();   // let the card drain before the next loan
+    }
+    const uint64_t us = (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+    device.zone_wait_us += us;
+    if (us > device.zone_wait_max_us) {
+        device.zone_wait_max_us = us;
+    }
+    return ok;
+}
+
+// lend / borrow / KV: the wait for a device with nothing copying, bounded (A). The predicate is per
+// device, and the worker that clears it needs this very mutex to do so (moe_cache_worker takes it to
+// retire a fill): a wedged fill or a worker stuck in the driver parked the scheduler thread here
+// forever, holding the mutex. A timeout declines the loan instead - every caller has an answer to "no
+// room", none has one for "never". GGML_CUDA_MOE_IDLE_TIMEOUT_MS (5000; 0 = unbounded).
+static int moe_cache_stall_backoff() {
+    static const int n = [] {
+        const char * env = getenv("GGML_CUDA_MOE_STALL_BACKOFF");
+        return env ? atoi(env) : 8;
+    }();
+    return n;
+}
+
+static bool moe_cache_wait_idle(moe_cache_session & session, moe_cache_device & device,
+                                std::unique_lock<std::mutex> & lock, const char * operation, moe_idle what) {
+    // 30 s, not 5: retiring a fill needs the card, so a card deep in a prefill batch keeps a copy
+    // inflight legitimately; the wait exists only for the worker that will never come back.
+    static const long long timeout_ms = [] {
+        const char * env = getenv("GGML_CUDA_MOE_IDLE_TIMEOUT_MS");
+        return env ? atoll(env) : 30000;
+    }();
+    const auto idle = [&] {
+        return what == MOE_IDLE_NO_PREFETCH ? !device.pg_busy : device.queue.empty() && !device.inflight;
+    };
+    if (idle()) {
+        return true;
+    }
+    if (timeout_ms <= 0 || session.idle_cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), idle)) {
+        return true;
+    }
+    device.idle_timeouts++;
+    device.stall_backoff = moe_cache_stall_backoff();
+    MOE_CACHE_LOG("[moe-cache] CUDA%d %s: the cache did not go idle in %lld ms (%zu jobs queued, inflight %d, "
+            "prefetch busy %d, restoration %d): declining the loan, %d calls to back off\n",
+            device.physical, operation, timeout_ms, device.queue.size(), (int) device.inflight,
+            (int) device.pg_busy, (int) device.rewarm_active, device.stall_backoff);
+    return false;
+}
+
+// A lend, a borrow, a KV change or an admission while a zone move of this device is in flight: the
+// pools are between the move of the entries and the bookkeeping that marks the region lent, so a slot
+// taken now would land in memory that is being handed over. Decline; the next graph asks again.
+static bool moe_cache_zone_busy(moe_cache_device & device, const char * operation) {
+    if (!device.zone_op) {
+        return false;
+    }
+    device.zone_declines++;
+    MOE_CACHE_LOG("[moe-cache] CUDA%d %s: refused, a zone move is in flight\n", device.physical, operation);
+    return true;
+}
+
+// A range given back is not free to lend again while the graph that owned it can still read it. The
+// sched realloc path synchronizes its backends before it reserves the next graph (ggml_backend.cpp),
+// so the compute stream's readers are already in; what that never covers is the prompt ring's copy
+// stream, a non-blocking stream of its own that no backend sync waits for. Record an event there and
+// refuse the next loan until it lands - the whole-device sync the WIP had put in the buffer's
+// destructor waited for everything, including a graph spinning for hosted rows it could not get.
+static void moe_cache_give_record(moe_cache_device & device) {
+    if (device.give_pending || !device.give_ev || !device.ring_copy_stream) {
+        return;   // no ring on this device, or one event already outstanding
+    }
+    ggml_cuda_set_device(device.logical);
+    if (cudaEventRecord(device.give_ev, device.ring_copy_stream) == cudaSuccess) {
+        device.give_pending = true;
+    }
+}
+
+// Wait for it, with the session's lock released. Refusing at once is not the answer on a card that is
+// full: the scheduler falls back to a compute buffer of its own, cudaMalloc fails on a 240k-token
+// context that has the whole card lent out, and the request dies with "Compute error" (measured on the
+// dual + MTP boot of 21 Dec, right after the first give-back). The ring's copies are tens of ms of
+// PCIe, so the wait is invisible; the bound is the drain's, and past it the card is not going idle.
+static bool moe_cache_give_wait(moe_cache_session & session, moe_cache_device & device,
+                                std::unique_lock<std::mutex> & lock, const char * operation) {
+    if (!device.give_pending) {
+        return true;
+    }
+    if (!device.give_ev || !device.ring_copy_stream) {
+        device.give_pending = false;   // nothing was recorded on: there is no reader to wait for
+        return true;
+    }
+    ggml_cuda_set_device(device.logical);
+    if (cudaEventQuery(device.give_ev) == cudaSuccess) {
+        (void) cudaGetLastError();
+        device.give_pending = false;
+        return true;
+    }
+    (void) cudaGetLastError();   // the notReady of the query is sticky, and the caller's checks must not read it
+    lock.unlock();
+    const bool ok = moe_cache_wait_query(device, operation, device.give_ev, nullptr, moe_cache_give_timeout_ms(), false);
+    lock.lock();
+    if (ok) {
+        device.give_pending = false;
+        return true;
+    }
+    device.give_declines++;
+    MOE_CACHE_LOG("[moe-cache] CUDA%d %s: a zone given back is still being read by the prompt ring after %lld ms, "
+            "declining the loan\n", device.physical, operation, moe_cache_give_timeout_ms());
+    return false;
+}
+
 // Lend up to n_zones zones of at least 'bytes' on the device of 'backend', one per pool.
 // Returns the number lent and fills 'zones', or 0 and lends nothing when fewer than two
 // zones are available (the prefetch needs two slots to overlap copies and compute).
@@ -7297,15 +7644,28 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
     }
 
     std::unique_lock<std::mutex> lock(session->mu);
+    if (moe_cache_zone_busy(*device, "lend")) {
+        return 0;
+    }
     // PREGATE: a prefill moves entries: no prefetch may be copying meanwhile
     device->pregate_window = false;
     device->pg_cands.clear();
     device->pg_next = 0;
-    session->idle_cv.wait(lock, [&] { return !device->pg_busy; });
+    if (!moe_cache_wait_idle(*session, *device, lock, "lend", MOE_IDLE_NO_PREFETCH)) {
+        return 0;
+    }
     if (device->dead.load() || !device->budget_ready) {
         return 0;   // no pool yet (first prefill) or cache disabled after a trim
     }
     session->lent_in_last_graph = true;
+    moe_cache_zone_events(*device);
+    if (device->stall_backoff > 0) {
+        device->stall_backoff--;   // a wait timed out not long ago: let the cache settle before lending again
+        return 0;
+    }
+    if (!moe_cache_give_wait(*session, *device, lock, "lend")) {
+        return 0;
+    }
     moe_cache_rewarm_stop_locked(*device);
     // the pools whose zone has room, and the slots each gives (a slot: zone_slice contiguous entries)
     std::vector<moe_cache_pool *> chosen;
@@ -7341,9 +7701,9 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
 
     // let the fills already decided land; nobody enqueues while we wait, since
     // admissions come from this very thread
-    session->idle_cv.wait(lock, [&] {
-        return device->queue.empty() && !device->inflight;
-    });
+    if (!moe_cache_wait_idle(*session, *device, lock, "lend", MOE_IDLE_NO_FILLS)) {
+        return 0;
+    }
     if (device->dead.load()) {
         return 0;
     }
@@ -7363,6 +7723,7 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
     ggml_cuda_set_device(device->logical);
 
     const auto t0 = std::chrono::steady_clock::now();
+    device->zone_op = true;   // the moves below are ours until the bookkeeping marks the region lent
     std::vector<std::vector<int>> moved(chosen.size());
     for (size_t i = 0; i < chosen.size(); i++) {
         moe_cache_evacuate(*device, *chosen[i], chosen[i]->zone_begin, chosen[i]->zone_end, moved[i]);
@@ -7374,10 +7735,14 @@ static int moe_cache_lend(void * opaque, void * backend, size_t bytes, void ** z
             m.first->zone_lent = true;
         }
     }
-    const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
-    if (error != cudaSuccess) {
-        // the bookkeeping already points at the destinations: the copies must land
-        moe_cache_cuda_ok(*device, error, "zone evacuation", true);
+    // the bookkeeping already points at the destinations: the copies must land, and the session's
+    // mutex goes with the wait (B) - a whole-card drain held under it starves the other card's fill
+    // worker and the hosted server that feeds the CPU rows this card's graph is waiting for
+    const bool drained = moe_cache_zone_drain(*session, *device, lock, "zone evacuation");
+    device->zone_op = false;
+    session->cv.notify_all();   // the fills the move held back
+    if (!drained) {
+        return 0;   // nothing lent: the entries that moved are simply not handed over
     }
     int given = 0;
     for (size_t i = 0; i < chosen.size(); i++) {
@@ -7659,6 +8024,15 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
     if (device->dead.load() || !device->budget_ready) {
         return nullptr;
     }
+    if (moe_cache_zone_busy(*device, "borrow")) {
+        return nullptr;
+    }
+    moe_cache_zone_events(*device);
+    // no back-off here, unlike lend: a refused borrow makes the draft allocate a compute buffer of its
+    // own, and on a card lent to the last byte that allocation is what fails the request
+    if (!moe_cache_give_wait(*session, *device, lock, "borrow")) {
+        return nullptr;
+    }
 
     // A loan stops the restoration, the MTP draft's too: it borrows its own compute buffer again for its first generation
     // pass, 88 ms after the restoration started, which has then brought back 328 of the 5 614 entries the prefill evicted
@@ -7692,9 +8066,9 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
                     bytes >> 20, left >> 20, largest >> 20);
             return nullptr;
         }
-        session->idle_cv.wait(lock, [&] {
-            return device->queue.empty() && !device->inflight;
-        });
+        if (!moe_cache_wait_idle(*session, *device, lock, "borrow", MOE_IDLE_NO_FILLS)) {
+            return nullptr;
+        }
         if (device->dead.load()) {
             return nullptr;
         }
@@ -7709,10 +8083,14 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
         ggml_cuda_set_device(device->logical);
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<std::pair<moe_cache_pool *, std::vector<int>>> moved;
+        device->zone_op = true;
         moe_cache_band_take(*device, a, a + size, moved);
-        const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
-        if (error != cudaSuccess) {
-            moe_cache_cuda_ok(*device, error, "borrow evacuation", true);
+        const bool drained = moe_cache_zone_drain(*session, *device, lock, "borrow evacuation");
+        device->zone_op = false;
+        session->cv.notify_all();   // the fills the move held back
+        if (!drained) {
+            // the copies that moved the experts out never landed: the region is unusable, decline the loan
+            return nullptr;
         }
         device->band_loans.insert(std::upper_bound(device->band_loans.begin(), device->band_loans.end(), std::make_pair(a, a + size)),
                 std::make_pair(a, a + size));
@@ -7788,9 +8166,9 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
     }
 
     // let the fills already decided land; nobody enqueues while we wait
-    session->idle_cv.wait(lock, [&] {
-        return device->queue.empty() && !device->inflight;
-    });
+    if (!moe_cache_wait_idle(*session, *device, lock, "borrow", MOE_IDLE_NO_FILLS)) {
+        return nullptr;
+    }
     if (device->dead.load()) {
         return nullptr;
     }
@@ -7808,10 +8186,14 @@ static void * moe_cache_borrow(void * opaque, void * backend, size_t bytes) {
 
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<int> moved;
+    device->zone_op = true;
     moe_cache_evacuate(*device, *chosen, begin, low, moved);
-    const cudaError_t error = cudaStreamSynchronize(moe_cache_zone_stream);
-    if (error != cudaSuccess) {
-        moe_cache_cuda_ok(*device, error, "borrow evacuation", true);
+    const bool drained = moe_cache_zone_drain(*session, *device, lock, "borrow evacuation");
+    device->zone_op = false;
+    session->cv.notify_all();   // the fills the move held back
+    if (!drained) {
+        // the copies that moved the experts out never landed: the entries are unusable, decline the loan
+        return nullptr;
     }
     chosen->lent.push_back({begin, slots});
     chosen->lent_low = begin;
@@ -7872,6 +8254,7 @@ static void moe_cache_give_back(void * opaque, void * backend, void * ptr) {
             }
             moe_cache_band_release(*device, a, b);
             device->zone_restores++;
+            moe_cache_give_record(*device);   // not free to re-lend until the ring's reads of it are done
             MOE_CACHE_LOG("[moe-cache] CUDA%d give back: %zu MiB at %zu MiB\n", device->physical, (b - a) >> 20, a >> 20);
             return;
         }
@@ -7896,6 +8279,7 @@ static void moe_cache_give_back(void * opaque, void * backend, void * ptr) {
             }
             pool.lent_low = pool.lent.empty() ? INT_MAX : low;
             device->zone_restores++;
+            moe_cache_give_record(*device);   // not free to re-lend until the ring's reads of it are done
             MOE_CACHE_LOG("[moe-cache] CUDA%d give back: %d entries at %d to the %s pool\n",
                     device->physical, block.count, block.begin,
                     ggml_type_name((ggml_type)pool.wtype));
@@ -7942,6 +8326,7 @@ static void moe_cache_restore(void * opaque, void * backend) {
     }
     if (restored) {
         device->zone_restores++;
+        moe_cache_give_record(*device);   // not free to re-lend until the ring's reads of it are done
         // The zones come back in a graph that does not prefetch: the first of the answer. Armed here, the restoration
         // starts at this graph's first hosted layer; armed at the next graph's start (moe_cache_session_enter_impl, which
         // still saw the zones out at this one's), it started a pass late: 85 ms after a 131k prompt, the coldest pass
@@ -12546,6 +12931,7 @@ static void moe_cache_ring_zone(void * opaque, void * backend, void * base, size
         device->ring = new moe_ring_state();
         moe_ring_state & r = *device->ring;
         CUDA_CHECK(ggml_cuda_stream_create_copy(&r.copy, cudaStreamNonBlocking));
+        device->ring_copy_stream = r.copy;   // the give-back gate reads it (moe_cache_give_record)
         r.done.resize(moe_ring_state::P);
         r.copied.resize(moe_ring_state::P);
         for (int k = 0; k < moe_ring_state::P; k++) {
