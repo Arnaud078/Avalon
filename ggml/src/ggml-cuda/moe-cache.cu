@@ -6864,10 +6864,10 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         bytes += pool.expert_size;
     }
     if (err == cudaSuccess) {
-        err = cudaStreamSynchronize(moe_cache_zone_stream);
+        err = moe_cache_sync_zone(device, "preload") ? cudaSuccess : cudaErrorUnknown;
     }
     if (err != cudaSuccess) {
-        (void) cudaStreamSynchronize(moe_cache_zone_stream);   // no copy may still read a slot given back
+        (void) moe_cache_sync_zone(device, "preload settle");   // no copy may still read a slot given back
     }
     for (const auto & h : arena_held) {
         h.first->release(h.second);
