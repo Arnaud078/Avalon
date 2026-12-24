@@ -6765,7 +6765,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     char * stage_base = nullptr;
     size_t stage_ring = 0;
     std::vector<std::pair<char *, size_t>> stage_reg;
-    size_t staged = 0, staged_bytes = 0, stage_fail = 0;
+    size_t staged = 0, staged_bytes = 0, stage_fail = 0, stage_busy = 0;
     static const int stage_slots = getenv("GGML_CUDA_MOE_PRELOAD_STAGE") ? atoi(getenv("GGML_CUDA_MOE_PRELOAD_STAGE")) : 64;
     if (stage_slots > 0 && device.arena_readers && !device.arena_files.empty()) {
         size_t slot_bytes = 0;
@@ -6782,7 +6782,9 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
                 bool refused = false;
                 for (size_t done = 0; done < ring && !refused;) {
                     const size_t n = std::min((size_t) (64 << 20), ring - done);
-                    if (cudaHostRegister((char *) p + done, n, cudaHostRegisterPortable) == cudaSuccess) {
+                    // Mapped, like the arena's own pieces and cudaHostAlloc: an H2D copy from a registered buffer
+                    // that is not mapped into the device's address space returns cudaErrorInvalidValue on ROCm.
+                    if (cudaHostRegister((char *) p + done, n, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
                         stage_reg.push_back({(char *) p + done, n});
                         done += n;
                     } else {
@@ -6820,13 +6822,13 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         }
         device.arena_readers->run(tasks);
         for (size_t i = 0; i < pending.size() && err == cudaSuccess; i++) {
-            if (!ok[i]) {
-                stage_fail++;
-                continue;
-            }
             const stage_load & e = pending[i];
+            // the ring read succeeded: copy from the pinned slot; the mapping is the fallback (best-effort, so a
+            // ring copy that errors never fails the whole preload)
+            bool used_ring = ok[i];
             for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
-                const char * src = staging.slots[e.slot].part[r];
+                const char * src = used_ring ? staging.slots[e.slot].part[r]
+                                             : (const char *) e.layer->tensor[r] + (size_t) e.expert * e.layer->stride[r];
                 const bool follows = e.expert + 1 < e.layer->n_expert && e.layer->stride[r] == e.layer->bytes[r];
                 err = cudaMemcpyAsync(e.dst + e.pool->role_offset[r], src, e.pool->role_bytes[r] + (follows ? e.pool->role_pad[r] : 0),
                                       cudaMemcpyHostToDevice, moe_cache_zone_stream);
@@ -6835,9 +6837,27 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
                                           cudaMemcpyHostToDevice, moe_cache_zone_stream);
                 }
             }
-            if (ok[i]) {
+            if (used_ring && err != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = cudaSuccess;   // never fail the preload on staging: redo this expert from the mapping
+                used_ring = false;
+                stage_fail++;
+                for (int r = 0; r < MOE_ROLES; r++) {
+                    const char * src = (const char *) e.layer->tensor[r] + (size_t) e.expert * e.layer->stride[r];
+                    const bool follows = e.expert + 1 < e.layer->n_expert && e.layer->stride[r] == e.layer->bytes[r];
+                    err = cudaMemcpyAsync(e.dst + e.pool->role_offset[r], src, e.pool->role_bytes[r] + (follows ? e.pool->role_pad[r] : 0),
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                    if (err == cudaSuccess && e.pool->role_pad[r] && !follows) {
+                        err = cudaMemcpyAsync(e.dst + e.pool->role_offset[r] + e.pool->role_bytes[r], src, e.pool->role_pad[r],
+                                              cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                    }
+                }
+            }
+            if (used_ring) {
                 staged++;
                 staged_bytes += e.pool->expert_size;
+            } else if (!ok[i]) {
+                stage_fail++;
             }
         }
         if (err == cudaSuccess) {
@@ -6958,6 +6978,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
                     flush_stage();
                 }
             } else {
+                stage_busy++;   // the ring was full or the key already there: copy straight from the mapping
                 for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
                     const char * src = (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
                     const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
@@ -7033,9 +7054,10 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     device.preload_us = ggml_time_us() - t0;
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) from %s in %.2f s, %zu of %u pairs outside the model\n",
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
-    if (staged) {
+    if (stage_slots > 0) {
         MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) staged through the ring (O_DIRECT then pinned->device), "
-                "%zu fell back to the mapping\n", device.physical, staged, staged_bytes / 1073741824.0, stage_fail);
+                "%zu ring reads failed, %zu ring full, %zu from the mapping\n", device.physical,
+                staged, staged_bytes / 1073741824.0, stage_fail, stage_busy, loaded > staged ? loaded - staged : 0);
     }
 }
 
