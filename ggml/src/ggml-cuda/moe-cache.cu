@@ -6751,6 +6751,103 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     std::vector<moe_cache_pool *> installed_pool;
     std::vector<std::pair<moe_expert_arena *, int>> arena_held;
     cudaError_t err = cudaSuccess;
+    // PRELOAD STAGE: the experts the seeded arena does not hold are copied from the model's mapping, and that
+    // mapping is POSIX_MADV_RANDOM pageable: a pageable H2D copy stages through a bounce buffer with one copy
+    // in flight, so those experts copy at ~330 MiB/s (11.64 GiB in 35 s). The arena is capped by KFD's system
+    // memory limit at ~7 GiB (~2400 experts) and the seed fills it at 6.2 GB/s; the other ~4000 of the ranking
+    // are the pageable tail. Stage them through a small ring of registered host slots, filled with O_DIRECT by
+    // the same reader threads the seed uses, then copied pinned->device at the arena's rate. The ring is its own
+    // arena so the seeded hot set is never evicted; each slot is given back once its copy lands.
+    // GGML_CUDA_MOE_PRELOAD_STAGE=N (64 slots of the largest expert; 0: the old pageable copy).
+    struct stage_load { const moe_cache_layer * layer; const moe_cache_pool * pool; char * dst; moe_cache_job job; int slot; int expert; };
+    std::vector<stage_load> pending;
+    moe_expert_arena staging;
+    char * stage_base = nullptr;
+    size_t stage_ring = 0;
+    std::vector<std::pair<char *, size_t>> stage_reg;
+    size_t staged = 0, staged_bytes = 0, stage_fail = 0;
+    static const int stage_slots = getenv("GGML_CUDA_MOE_PRELOAD_STAGE") ? atoi(getenv("GGML_CUDA_MOE_PRELOAD_STAGE")) : 64;
+    if (stage_slots > 0 && device.arena_readers && !device.arena_files.empty()) {
+        size_t slot_bytes = 0;
+        for (const auto & aa : device.arenas) {
+            if (aa && aa->slot_bytes > slot_bytes) {
+                slot_bytes = aa->slot_bytes;
+            }
+        }
+        if (slot_bytes > 0) {
+            const size_t ring = (size_t) stage_slots * slot_bytes;
+            void * p = mmap(nullptr, ring, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (p != MAP_FAILED) {
+                moe_cache_host_huge_pages(p, ring);
+                bool refused = false;
+                for (size_t done = 0; done < ring && !refused;) {
+                    const size_t n = std::min((size_t) (64 << 20), ring - done);
+                    if (cudaHostRegister((char *) p + done, n, cudaHostRegisterPortable) == cudaSuccess) {
+                        stage_reg.push_back({(char *) p + done, n});
+                        done += n;
+                    } else {
+                        (void) cudaGetLastError();   // KFD's system memory limit: fall back to the pageable copy
+                        refused = true;
+                    }
+                }
+                if (!refused) {
+                    stage_base = (char *) p;
+                    stage_ring = ring;
+                    staging.init(stage_base, slot_bytes, stage_slots);
+                    staging.evict = false;   // the ring is reused in place; it never evicts the arena's hot set
+                    pending.reserve(stage_slots);
+                    MOE_CACHE_LOG("[moe-cache] CUDA%d preload: staging %d x %zu KiB of registered host through O_DIRECT\n",
+                            device.physical, stage_slots, slot_bytes >> 10);
+                } else {
+                    for (const auto & rg : stage_reg) {
+                        (void) cudaHostUnregister(rg.first);
+                    }
+                    stage_reg.clear();
+                    (void) munmap(p, ring);
+                }
+            }
+        }
+    }
+    // fill the ring with O_DIRECT (the reader threads), copy pinned->device, wait for the copies, give the slots back
+    auto flush_stage = [&] {
+        if (pending.empty()) {
+            return;
+        }
+        std::vector<std::function<void()>> tasks;
+        std::vector<char> ok(pending.size(), 0);
+        for (size_t i = 0; i < pending.size(); i++) {
+            tasks.push_back([&, i] { ok[i] = moe_arena_load(device, staging, pending[i].slot, pending[i].job, *pending[i].pool); });
+        }
+        device.arena_readers->run(tasks);
+        for (size_t i = 0; i < pending.size() && err == cudaSuccess; i++) {
+            if (!ok[i]) {
+                stage_fail++;
+                continue;
+            }
+            const stage_load & e = pending[i];
+            for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                const char * src = staging.slots[e.slot].part[r];
+                const bool follows = e.expert + 1 < e.layer->n_expert && e.layer->stride[r] == e.layer->bytes[r];
+                err = cudaMemcpyAsync(e.dst + e.pool->role_offset[r], src, e.pool->role_bytes[r] + (follows ? e.pool->role_pad[r] : 0),
+                                      cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                if (err == cudaSuccess && e.pool->role_pad[r] && !follows) {
+                    err = cudaMemcpyAsync(e.dst + e.pool->role_offset[r] + e.pool->role_bytes[r], src, e.pool->role_pad[r],
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                }
+            }
+            if (ok[i]) {
+                staged++;
+                staged_bytes += e.pool->expert_size;
+            }
+        }
+        if (err == cudaSuccess) {
+            (void) (moe_cache_sync_zone(device, "preload stage") ? cudaSuccess : cudaErrorUnknown);   // the ring backs the copies until they land
+        }
+        for (size_t i = 0; i < pending.size(); i++) {
+            staging.abort(pending[i].slot);   // writing slots: abort gives them back, nothing is evicted
+        }
+        pending.clear();
+    };
     // GGML_CUDA_MOE_CACHE_PRELOAD_FREE=N (240 by default, 0: none): N slots of the cache left free by the preload, shared
     // by the pools in proportion to their slots (the ranking's least demanded experts of each pool are left out). A
     // pool with free slots admits a demanded expert sooner (admit_after, not readmit_after) and evicts nothing for it:
@@ -6838,15 +6935,50 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         const int a = ar ? ar->acquire(key) : -1;
         if (a >= 0) {
             arena_held.push_back({ar, a});
-        }
-        for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
-            const char * src = a >= 0 ? ar->slots[a].part[r] : (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
-            const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
-            err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
-                                  cudaMemcpyHostToDevice, moe_cache_zone_stream);
-            if (err == cudaSuccess && pool.role_pad[r] && !follows) {
-                err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+            for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                const char * src = ar->slots[a].part[r];
+                const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
+                err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
                                       cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                    err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                }
+            }
+        } else if (staging.active()) {
+            // not in the arena: read it into the ring with O_DIRECT and copy from there, instead of the pageable
+            // mapping. The ring slot is filled and copied in batches by flush_stage(); the VRAM slot is reserved
+            // now, its bytes land when the batch is flushed (the session lock is held, nothing reads yet).
+            moe_cache_job jb;
+            moe_cache_job_sources(layer, pool, expert, jb);
+            const int ss = staging.take(key, pool_index);
+            if (ss >= 0) {
+                pending.push_back({&layer, &pool, dst, jb, ss, expert});
+                if ((int) pending.size() >= stage_slots) {
+                    flush_stage();
+                }
+            } else {
+                for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                    const char * src = (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
+                    const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
+                    err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                    if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                        err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+                                              cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                    }
+                }
+            }
+        } else {
+            for (int r = 0; r < MOE_ROLES && err == cudaSuccess; r++) {
+                const char * src = (const char *) layer.tensor[r] + (size_t) expert * layer.stride[r];
+                const bool follows = expert + 1 < layer.n_expert && layer.stride[r] == layer.bytes[r];
+                err = cudaMemcpyAsync(dst + pool.role_offset[r], src, pool.role_bytes[r] + (follows ? pool.role_pad[r] : 0),
+                                      cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                if (err == cudaSuccess && pool.role_pad[r] && !follows) {
+                    err = cudaMemcpyAsync(dst + pool.role_offset[r] + pool.role_bytes[r], src, pool.role_pad[r],
+                                          cudaMemcpyHostToDevice, moe_cache_zone_stream);
+                }
             }
         }
         moe_cache_slot & slot = pool.slots[s];
@@ -6863,6 +6995,7 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
         loaded++;
         bytes += pool.expert_size;
     }
+    flush_stage();   // the last partial batch
     if (err == cudaSuccess) {
         err = moe_cache_sync_zone(device, "preload") ? cudaSuccess : cudaErrorUnknown;
     }
@@ -6871,6 +7004,13 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     }
     for (const auto & h : arena_held) {
         h.first->release(h.second);
+    }
+    if (stage_base) {
+        for (const auto & rg : stage_reg) {
+            (void) cudaHostUnregister(rg.first);
+        }
+        (void) munmap(stage_base, stage_ring);
+        stage_base = nullptr;
     }
     // hottest first in the list: each pushed to the front ends up hotter than the ones pushed after it
     for (size_t k = 0; k < installed.size(); k++) {
@@ -6893,6 +7033,10 @@ static void moe_cache_preload(const moe_cache_session & session, moe_cache_devic
     device.preload_us = ggml_time_us() - t0;
     MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) from %s in %.2f s, %zu of %u pairs outside the model\n",
             device.physical, loaded, bytes / 1073741824.0, path, (ggml_time_us() - t0) / 1e6, skipped, n_ranked);
+    if (staged) {
+        MOE_CACHE_LOG("[moe-cache] CUDA%d preload: %zu experts (%.2f GiB) staged through the ring (O_DIRECT then pinned->device), "
+                "%zu fell back to the mapping\n", device.physical, staged, staged_bytes / 1073741824.0, stage_fail);
+    }
 }
 
 // the model's host expert bytes and cards (moe-ram-budget.h): kept until the first card of the process decides, ignored after
