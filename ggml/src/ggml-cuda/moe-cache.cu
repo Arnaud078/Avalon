@@ -8919,8 +8919,15 @@ static uint32_t * g_rows_flag_m = nullptr;
 static uint32_t * g_rows_ticket = nullptr;       // batches read by the GPU: in the memory of the GPU that runs the node
 static int g_rows_ticket_device = -1;            // that GPU (allocated at the node's first launch)
 static uint32_t g_rows_count = 0;
-static std::atomic<void (*)(void *)> g_rows_fn{nullptr};
-static void * g_rows_user = nullptr;
+// one host-side sequence: the tasks, the staging, the slot and the counts. A single pending task assumed a registered
+// batch drains before the next one registers (true while one hosted thread served the launches): with a hosted team
+// (GGML_CUDA_MOE_HOSTED_THREADS past 12, SERVER_TEAM_ACTIVE) two batches could register before the first wait drained
+// one, the second store overwrote the first task, that batch's count never came, and k_host_rows_wait spun on
+// flag[0] >= want forever - the boot stopped after "host rows: ticket allocated", health dead, nothing logged.
+// A queue drains every registration exactly once, in order, under one mutex; the staging is written only inside run,
+// so two batches' gathers can no longer land in the same slot bytes either (the Avalon#50 class).
+static std::mutex g_rows_mu;
+static std::deque<std::pair<void (*)(void *), void *>> g_rows_queue;
 
 void * ggml_cuda_host_rows_buffer(size_t bytes) {
     // on by default where it was measured to pay (RX 7900 XT: replay of 3 tokens -0.5 %); an RTX 4090 lost to it in both
@@ -8956,17 +8963,19 @@ void * ggml_cuda_host_rows_buffer(size_t bytes) {
 }
 
 void ggml_cuda_host_rows_task(void (*fn)(void *), void * user) {
-    g_rows_user = user;
-    g_rows_fn.store(fn, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_rows_mu);
+    g_rows_queue.emplace_back(fn, user);
 }
 
-// the pending task, then the count the GPU waits for
+// the oldest pending task, then the count the GPU waits for: one drain per registration, in registration order
 static void moe_host_rows_run() {
-    void (*fn)(void *) = g_rows_fn.exchange(nullptr, std::memory_order_acq_rel);
-    if (!fn) {
+    std::lock_guard<std::mutex> lock(g_rows_mu);
+    if (g_rows_queue.empty()) {
         return;
     }
-    fn(g_rows_user);
+    const std::pair<void (*)(void *), void *> task = g_rows_queue.front();
+    g_rows_queue.pop_front();
+    task.first(task.second);
     // the batch's slot, once the kernel of the batch HOST_ROWS_SLOTS before it has read it (the host is at most a batch or
     // two ahead: never waited for in practice)
     const uint32_t seq = g_rows_count + 1;
