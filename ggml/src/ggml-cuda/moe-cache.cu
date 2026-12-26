@@ -2292,7 +2292,6 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
         }
         if (error != cudaSuccess) {
             moe_cache_cuda_ok(*device, error, "expert prefetch", true);
-            moe_cache_trim_session(*session, device->physical);
         }
     };
 
@@ -2517,7 +2516,6 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
 
         if (error != cudaSuccess) {
             moe_cache_cuda_ok(*device, error, "expert fill", true);
-            moe_cache_trim_session(*session, device->physical);
         }
     }
 
@@ -2531,6 +2529,7 @@ static void moe_cache_worker(moe_cache_session * session, moe_cache_device * dev
     if (stage) {
         cudaFreeHost(stage);
     }
+    session->idle_cv.notify_all();
 }
 
 static bool moe_cache_start_worker(
