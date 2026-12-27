@@ -8650,6 +8650,9 @@ struct moe_hosted_state {
     uint32_t * m_split_diag = nullptr;
     bool split_diag_logged = false;
     std::mutex mu;
+    // one layer registration at a time, without mu: mu is the server's (moe_hosted_serve_one), and a registration's
+    // blocking HIP calls must not hold it (see moe_hosted_register)
+    std::mutex register_mu;
     std::unordered_map<const void *, int> slot_of;          // gate weights -> slot
     std::vector<std::unique_ptr<moe_hosted_layer>> layers;
     moe_hosted_mailbox * h_mail = nullptr;
@@ -9044,7 +9047,11 @@ bool ggml_cuda_host_rows_node(ggml_backend_cuda_context & ctx, ggml_tensor * nod
     }
     GGML_ASSERT(g_rows_ticket_device == ctx.device && "the host rows node moved to another GPU");
     if (now) {
-        moe_host_rows_run();
+        // the eager run is the graph's first evaluation (the warm-up, ahead of any apply): this node has no rows of
+        // its batch to deliver, and running a task here would move the host sequence with no launch waiting on it -
+        // a later replay would then spin for a count no sequence ever raises (the boot stopped after the ticket line
+        // with 24 hosted threads, zonewait-9/10 in the container). The warm-up's outputs are discarded: do nothing.
+        return true;
     }
     (void) cudaGetLastError();
     k_host_rows_wait<<<1, 1024, 0, ctx.stream()>>>(g_rows_flag_m, g_rows_ticket, (const char *) g_rows_m,
@@ -12543,11 +12550,19 @@ static void moe_hosted_shutdown(moe_cache_session * session) {
 static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_device & device,
                                               const ggml_tensor * gate_w, const ggml_tensor * up_w,
                                               const ggml_tensor * down_w, int n_used, int & slot) {
-    std::lock_guard<std::mutex> lock(st.mu);
-    const auto found = st.slot_of.find(gate_w->data);
-    if (found != st.slot_of.end()) {
-        slot = found->second;
-        return st.layers[slot].get();
+    // one creator at a time, but NOT under st.mu: the allocations below (cudaMalloc, a memset that waits, a synchronous
+    // copy) can block in a HIP call that waits for the stream while a launched block waits for its mailbox, and the
+    // server serves that mailbox under st.mu (moe_hosted_serve_one) - held here, the boot deadlocked after the host
+    // rows ticket line with 24 hosted threads (zonewait-9/10/11 in the container). The layer stays unpublished until
+    // the end, so the server never reads it half-built.
+    std::lock_guard<std::mutex> register_lock(st.register_mu);
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        const auto found = st.slot_of.find(gate_w->data);
+        if (found != st.slot_of.end()) {
+            slot = found->second;
+            return st.layers[slot].get();
+        }
     }
     std::unique_ptr<moe_hosted_layer> layer(new moe_hosted_layer());
     layer->gate_w = gate_w;
@@ -12664,9 +12679,12 @@ static moe_hosted_layer * moe_hosted_register(moe_hosted_state & st, moe_cache_d
         // addresses captured in graphs: one embedding and expert width per session
         GGML_ASSERT(act_bytes <= st.q8_act_bytes && mid_bytes <= st.q8_mid_bytes);
     }
-    slot = (int) st.layers.size();
-    st.slot_of[gate_w->data] = slot;
-    st.layers.push_back(std::move(layer));
+    {
+        std::lock_guard<std::mutex> lock(st.mu);
+        slot = (int) st.layers.size();
+        st.slot_of[gate_w->data] = slot;
+        st.layers.push_back(std::move(layer));
+    }
     return st.layers.back().get();
 }
 
