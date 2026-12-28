@@ -1664,8 +1664,8 @@ private:
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
         if (params_base.n_ctx_checkpoints > 0) {
-            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
-                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d, budget = %d MiB\n",
+                    params_base.n_ctx_checkpoints, params_base.checkpoint_min_step, params_base.ckpt_ram_mib);
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -2749,6 +2749,27 @@ private:
 
             ckpt_spare.recycle(slot.prompt.checkpoints.front().data_tgt);
             slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+        }
+
+        // keep the checkpoints' total bytes bounded (--checkpoint-ram), oldest first: a long prompt's states are
+        // large (~115 MiB each), so the count alone does not bound the arena
+        if (params_base.ckpt_ram_mib > 0) {
+            const size_t budget = (size_t) params_base.ckpt_ram_mib << 20;
+            size_t total = 0;
+            for (const auto & c : slot.prompt.checkpoints) {
+                total += c.size();
+            }
+            while (!slot.prompt.checkpoints.empty() && total >= budget) {
+                const auto & cur = slot.prompt.checkpoints.front();
+
+                SLT_WRN(slot, "erasing context checkpoint over the budget (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, total %.1f of %d MiB)\n",
+                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024,
+                        (float) total / 1024 / 1024, params_base.ckpt_ram_mib);
+
+                total -= cur.size();
+                ckpt_spare.recycle(slot.prompt.checkpoints.front().data_tgt);
+                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            }
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
