@@ -12942,6 +12942,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, n, mk.second, { 1, 1 }, { 1, 1 }));
         }
     }
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{1, 640}, {3, 640}, {4, 640}, {5, 640}, {16, 1024}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, { 1, 1 }, { 1, 1 }));
+    }
 
     // The SYCL backend picks between one and two output rows per subgroup by row count when there
     // are two destination columns (Q4_K_MMVQ_ROW_PAIR_MIN_NROWS in ggml-sycl/mmvq.cpp). Cover both
