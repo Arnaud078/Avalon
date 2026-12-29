@@ -14177,6 +14177,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 64, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(4100, 64, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, 8));
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 3, 8));
+    for (int64_t heads : {4, 16}) {
+        test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, heads));
+        test_cases.emplace_back(new test_qsa_select_tiles(4100, 64, 4, 17, 1, true, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true, 1.0f, 0.0f, 0, heads));
+    }
     test_cases.emplace_back(new test_qsa_select_tiles(40960, 512, 4, 37, 1, false, true, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 2, true));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 1, {12, 1}, 65536, 200, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 1, 2, 3}, true, false, 2048));
 

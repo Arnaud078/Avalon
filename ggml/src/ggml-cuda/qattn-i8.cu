@@ -679,8 +679,8 @@ static __global__ void __launch_bounds__(128) k_qattn_f16(const qattn_args a) {
 // cache (RX 6800 XT: 1.7 ns a query and cell, 75 % of a 250k prefill). The same attention of a list per query, without
 // WMMA: q is quantized to int8 once a block (as k_qattn_i8), a thread scores its cell for the heads of its wave by dp4a
 // (K's q8_0 row read once a wave), the online softmax is k_qattn_f16's, a thread then owns 2 values of the output (a
-// byte of V's q4_0 blocks: its 2 codes) for the 12 heads in FP32, V decoded once a cell. 12 heads a KV head only
-// (qattn_rdna2_shapes, asserted at the launch); rows 12 to 15 of the shared arrays are padding. GGML_CUDA_QATTN_RDNA2=0:
+// byte of V's q4_0 blocks: its 2 codes) for up to 16 heads in FP32, V decoded once a cell. The head count is a
+// multiple of 4 up to 16 (qattn_rdna2_shapes, asserted at the launch); rows NH to 15 of the shared arrays are padding. GGML_CUDA_QATTN_RDNA2=0:
 // off (the dense slices). A build with -DGGML_CUDA_QATTN_RDNA2_FAULT (the tests' negative controls, never a release)
 // reads the variable of that name: 1 drops each list's first cell, 2 scales V's first block of it
 struct qattn_rdna2_smem {
@@ -868,12 +868,14 @@ static bool qattn_rdna2_arch(const int cc) {
     return on && GGML_CUDA_CC_IS_RDNA2(cc);
 }
 
-// the shapes k_qattn_rdna2 takes, as the tests cover them: f32 queries, a q8_0 K and a q4_0 V of 256 values, 12 heads
-// a KV head (what the graph builder knows before it builds the node: ggml_cuda_qsa_list)
+// the shapes k_qattn_rdna2 takes, as the tests cover them: f32 queries, a q8_0 K and a q4_0 V of 256 values, and
+// 4, 8, 12 or 16 heads a KV head (what the graph builder knows before it builds the node: ggml_cuda_qsa_list)
 static bool qattn_rdna2_shapes(const int cc, const ggml_type type_q, const ggml_type type_k, const ggml_type type_v,
         const int64_t d_q, const int64_t d_k, const int64_t d_v, const int64_t n_head_q, const int64_t n_head_kv) {
+    const int64_t n_head = n_head_kv > 0 ? n_head_q / n_head_kv : 0;
     return qattn_rdna2_arch(cc) && type_q == GGML_TYPE_F32 && type_k == GGML_TYPE_Q8_0 && type_v == GGML_TYPE_Q4_0 &&
-        d_q == 256 && d_k == 256 && d_v == 256 && n_head_kv > 0 && (n_head_q == 12*n_head_kv || n_head_q == 8*n_head_kv);
+        d_q == 256 && d_k == 256 && d_v == 256 && n_head_kv > 0 && n_head_q == n_head*n_head_kv &&
+        n_head >= 4 && n_head <= 16 && n_head % 4 == 0;
 }
 
 // whether k_qattn_rdna2 takes this attention: a list per query (ggml_qsa_select_tiles of 1) of any number of queries
@@ -1318,15 +1320,19 @@ void ggml_cuda_qattn_i8(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     } else if (qattn_f16_on(cc)) {
         qattn_f16_launch(a, grid, block, ctx.stream());
     } else if (qattn_rdna2_arch(cc)) {
-        GGML_ASSERT(a.n_head == 12 || a.n_head == 8);   // k_qattn_rdna2's instances (qattn_rdna2_shapes)
+        GGML_ASSERT(a.n_head >= 4 && a.n_head <= 16 && a.n_head % 4 == 0);   // k_qattn_rdna2's instances
 #ifdef GGML_CUDA_QATTN_RDNA2_FAULT
         static const int fault = [] { const char * e = getenv("GGML_CUDA_QATTN_RDNA2_FAULT"); return e ? atoi(e) : 0; }();
         a.skip = fault;
 #endif
-        if (a.n_head == 8) {
+        if (a.n_head == 4) {
+            k_qattn_rdna2<4><<<grid, block, 0, ctx.stream()>>>(a);
+        } else if (a.n_head == 8) {
             k_qattn_rdna2<8><<<grid, block, 0, ctx.stream()>>>(a);
-        } else {
+        } else if (a.n_head == 12) {
             k_qattn_rdna2<12><<<grid, block, 0, ctx.stream()>>>(a);
+        } else {
+            k_qattn_rdna2<16><<<grid, block, 0, ctx.stream()>>>(a);
         }
     } else {
         k_qattn_i8<<<grid, block, 0, ctx.stream()>>>(a);

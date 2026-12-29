@@ -339,8 +339,8 @@ struct ggml_moe_cache_api {
     int64_t (*qsa_query_min_kv)(void);
     // whether every GPU of the backend, without a kernel for the tiles (qsa_tiles false), has the attention of a list
     // per query (ggml_qsa_select_tiles of 1) for a K and a V of these types (ggml_type), heads of d_head values, n_head_q
-    // heads of queries in all and n_head_kv of the cache: RDNA2, a q8_0 K and a q4_0 V of 256 values, 12 heads of queries
-    // a head of the cache. null or false: none, the graph builder keeps the dense slices
+    // heads of queries in all and n_head_kv of the cache: RDNA2, a q8_0 K and a q4_0 V of 256 values, 4, 8, 12 or 16
+    // heads of queries a head of the cache. null or false: none, the graph builder keeps the dense slices
     bool (*qsa_list)(int type_k, int type_v, int d_head, int n_head_q, int n_head_kv);
     // whether the prefill ring (GGML_CUDA_MOE_RING_PREFILL) can be used: false when only a part of the experts is in
     // registered RAM (the arena of a machine with less RAM than the experts take), where the ring would copy the others
