@@ -277,6 +277,7 @@ llama_context::llama_context(
     cparams.stage_il0 = params.stage_device >= 0 ? params.stage_il0 : 0;
     cparams.stage_il1 = params.stage_device >= 0 ? params.stage_il1 : -1;
     cparams.mtp_h_src = &mtp_h_src;
+    cparams.dflash_embd_src = &dflash_embd_src;
 
     // TODO: more generic
     if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
@@ -1816,6 +1817,75 @@ void llama_context::set_nextn_rows_cb(llama_nextn_rows_cb cb, void * user) {
     nextn_cb_user = user;
     // with the stages, the host buffer holds the rows of one ubatch (a batch the cb does not take grows it at decode)
     nextn_rows_want = cb && (stage_first || llama_mtp_rows_cb_single()) ? (int64_t) cparams.n_ubatch : -1;
+}
+
+void llama_context::set_layer_inp_rows_cb(llama_layer_inp_rows_cb cb, void * user) {
+    layer_inp_cb      = cb;
+    layer_inp_cb_user = user;
+}
+
+const ggml_tensor * llama_context::dflash_staging_buffer(int64_t n_embd, int64_t n_rows, ggml_backend_t * backend) {
+    if (n_embd <= 0 || n_rows <= 0) {
+        return nullptr;
+    }
+    if (!dflash_stage_backend) {
+        for (auto & b : backends) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(b.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                dflash_stage_backend = b.get();
+                break;
+            }
+        }
+    }
+    if (!dflash_stage_backend) {
+        return nullptr;
+    }
+    if (dflash_stage && (dflash_stage->ne[0] != n_embd || dflash_stage->ne[1] < n_rows)) {
+        dflash_stage = nullptr;
+        dflash_stage_buf.reset();
+        dflash_stage_ctx.reset();
+    }
+    if (!dflash_stage) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ 4*ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        dflash_stage_ctx.reset(ggml_init(params));
+        dflash_stage = ggml_new_tensor_2d(dflash_stage_ctx.get(), GGML_TYPE_F32, n_embd, n_rows);
+        dflash_stage_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(dflash_stage_ctx.get(),
+                ggml_backend_sched_get_buffer_type(sched.get(), dflash_stage_backend)));
+        if (!dflash_stage_buf) {
+            dflash_stage = nullptr;
+            dflash_stage_ctx.reset();
+            return nullptr;
+        }
+    }
+    if (backend) {
+        *backend = dflash_stage_backend;
+    }
+    return dflash_stage;
+}
+
+bool llama_context::set_dflash_embd_src(const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend) {
+    if (!rows || n_rows <= 0) {
+        dflash_embd_src = {};
+        return true;
+    }
+    if (!backend || !ggml_is_contiguous(rows)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_t dst = nullptr;
+    for (auto & b : backends) {
+        if (ggml_backend_get_device(b.get()) == dev) {
+            dst = b.get();
+        }
+    }
+    if (!dst) {
+        return false;
+    }
+    dflash_embd_src = { rows, n_rows, dst, 0 };
+    return true;
 }
 
 bool llama_context::set_mtp_h_rows(const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend, const float * row_first) {
@@ -3639,6 +3709,42 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
     }
+
+    // device-to-device layer taps (DFlash draft): hand the on-device tensors to the callback so the draft stages them
+    // on its own device, skipping the host round trip above
+    if (layer_inp_cb && n_tokens > 0) {
+        std::vector<int32_t>          layer_ids;
+        std::vector<const ggml_tensor *> tensors;
+        std::vector<ggml_backend_t>   backends;
+        for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
+            if (!cparams.embeddings_layer_inp[il]) {
+                continue;
+            }
+            ggml_tensor * t = res->get_layer_inp((int) il);
+            if (!t) {
+                continue;
+            }
+            ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+            if (!backend) {
+                continue;
+            }
+            layer_ids.push_back((int32_t) il);
+            tensors.push_back(t);
+            backends.push_back(backend);
+        }
+        if (!tensors.empty()) {
+            ggml_backend_sched_synchronize(sched.get());
+            llama_layer_inp_rows q = {
+                (int64_t) token_offset, (int64_t) n_tokens,
+                (uint32_t) layer_ids.size(),
+                layer_ids.data(), tensors.data(), backends.data(),
+            };
+            if (!layer_inp_cb(layer_inp_cb_user, &q)) {
+                LLAMA_LOG_ERROR("%s: the layer input callback failed on rows [%lld, %lld)\n", __func__,
+                        (long long) token_offset, (long long) (token_offset + n_tokens));
+            }
+        }
+    }
     return extracted;
 }
 
@@ -4005,7 +4111,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
         // layers are not offloaded the same way (the MTP draft): they belong on the GPU that runs the attention
         // and the MTP draft's hidden-state input: copied there from the target's rows on the device (llama_set_mtp_h_from); as
         // a host input it went device -> host, then back with the scheduler's copy (2 x 10 MB a 256-token pass)
-        if (strcmp(name, "qsa_pool_layout") == 0 || strcmp(name, "mtp_h_input_dev") == 0) {
+        if (strcmp(name, "qsa_pool_layout") == 0 || strcmp(name, "mtp_h_input_dev") == 0 || strcmp(name, "dflash_embd_input_dev") == 0) {
             for (const auto & backend : backends) {
                 if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU &&
                         ggml_backend_supports_op(backend.get(), cur)) {
@@ -5844,6 +5950,22 @@ bool llama_share_moe_cache(llama_context * ctx, llama_context * owner) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_layer_inp_rows_cb(llama_context * ctx, llama_layer_inp_rows_cb cb, void * user) {
+    ctx->set_layer_inp_rows_cb(cb, user);
+}
+
+bool llama_set_dflash_embd_src(llama_context * ctx, const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend) {
+    return ctx->set_dflash_embd_src(rows, n_rows, backend);
+}
+
+void llama_set_dflash_embd_window(llama_context * ctx, int64_t row0) {
+    ctx->set_dflash_embd_window(row0);
+}
+
+const ggml_tensor * llama_dflash_staging_buffer(llama_context * ctx, int64_t n_embd, int64_t n_rows, ggml_backend_t * backend) {
+    return ctx->dflash_staging_buffer(n_embd, n_rows, backend);
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {

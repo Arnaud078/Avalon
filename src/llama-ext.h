@@ -220,6 +220,35 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
 LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
+// Device-to-device layer input taps (DFlash draft): after each ubatch of a context with layer input extraction on,
+// the callback receives the on-device tensors of the tapped layers, valid until it returns. The draft stages them on
+// its own device (llama_set_dflash_embd_src) instead of the host round trip through llama_get_embeddings_layer_inp.
+// A false from the callback fails the decode. NULL unsets it.
+struct llama_layer_inp_rows {
+    int64_t             row0;       // batch row of this ubatch's first token
+    int64_t             n_rows;     // tokens in this ubatch
+    uint32_t            n_layers;   // number of tapped layers
+    const int32_t     * layer_ids;  // [n_layers] tapped layer indices
+    const ggml_tensor ** tensors;   // [n_layers] on-device layer input tensors [n_embd, n_rows]
+    ggml_backend_t    * backends;   // [n_layers] the backend each tensor lives on
+};
+typedef bool (*llama_layer_inp_rows_cb)(void * user, const struct llama_layer_inp_rows * r);
+LLAMA_API void llama_set_layer_inp_rows_cb(struct llama_context * ctx, llama_layer_inp_rows_cb cb, void * user);
+
+// The next embd-batch decode of ctx (a DFlash draft) copies its fused target-feature input from rows (n_rows of them,
+// on backend's device, [n_embd_enc, n_rows]) staged there by the layer-input callback, instead of from the batch's
+// host embd data. False, nothing set, when ctx has no backend on that device. NULL rows restores the host path.
+LLAMA_API bool llama_set_dflash_embd_src(struct llama_context * ctx, const struct ggml_tensor * rows, int64_t n_rows,
+                                         ggml_backend_t backend);
+// Sets the staging buffer row of the next embd-batch decode's first token (the batch is a chunk of a larger whole)
+LLAMA_API void llama_set_dflash_embd_window(struct llama_context * ctx, int64_t row0);
+
+// The DFlash draft's device staging buffer for the tapped target-layer features: [n_embd, n_rows] F32 on the draft's
+// first GPU backend, allocated on first use and grown as needed. The target's layer-input callback fills it, the
+// draft's embd-batch decode reads it through llama_set_dflash_embd_src. Returns NULL when no GPU backend is available.
+LLAMA_API const struct ggml_tensor * llama_dflash_staging_buffer(struct llama_context * ctx, int64_t n_embd, int64_t n_rows,
+                                                                  ggml_backend_t * backend);
+
 LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 //
