@@ -609,8 +609,17 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
         ggml_set_input(inp->embd);
 
+        inp->embd_src = cparams.dflash_embd_src;
+        // copied from the target's tapped layers staged on the device: on the GPU (graph_get_cb); filled by the host
+        // otherwise, in host memory where the scheduler's input copies order its writes after the previous pass
+        inp->embd_dev = inp->embd_src && inp->embd_src->src;
+
         ggml_tensor * inp_target = inp->embd;
-        cb(inp_target, "inp_target_features", -1);
+        if (inp->embd_dev) {
+            cb(inp_target, "dflash_embd_input_dev", -1);
+        } else {
+            cb(inp_target, "inp_target_features", -1);
+        }
 
         res->add_input(std::move(inp));
 
@@ -876,8 +885,15 @@ llama_model_dflash::graph_dsv4::graph_dsv4(const llama_model & model, const llm_
         inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, n_tokens);
         ggml_set_input(inp->embd);
 
+        inp->embd_src = cparams.dflash_embd_src;
+        inp->embd_dev = inp->embd_src && inp->embd_src->src;
+
         ggml_tensor * inp_target = inp->embd;
-        cb(inp_target, "inp_target_features", -1);
+        if (inp->embd_dev) {
+            cb(inp_target, "dflash_embd_input_dev", -1);
+        } else {
+            cb(inp_target, "inp_target_features", -1);
+        }
 
         res->add_input(std::move(inp));
 

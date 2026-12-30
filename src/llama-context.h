@@ -125,6 +125,9 @@ struct llama_context {
     bool mtp_h_rows_record(ggml_backend_t backend, ggml_backend_event_t ev);
     bool share_moe_cache(llama_context & owner);                                            // llama_share_moe_cache
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+    void set_layer_inp_rows_cb(llama_layer_inp_rows_cb cb, void * user);
+    bool set_dflash_embd_src(const ggml_tensor * rows, int64_t n_rows, ggml_backend_t backend);
+    void set_dflash_embd_window(int64_t row0) { dflash_embd_src.row0 = row0; }             // llama_set_dflash_embd_window
     void set_nextn_layer_offset(int32_t offset);
     bool set_mtp_h_from(llama_context & tgt, const float * row_first);                    // llama_set_mtp_h_from
     void set_mtp_h_window(int64_t row_base) { mtp_h_src.row_base = row_base; }             // llama_set_mtp_h_window
@@ -291,6 +294,8 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    const ggml_tensor * dflash_staging_buffer(int64_t n_embd, int64_t n_rows, ggml_backend_t * backend);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -393,6 +398,21 @@ private:
 
     // this context's hidden-state input read from another's device rows (cparams.mtp_h_src points here)
     llama_mtp_h_src mtp_h_src;
+
+    // this context's fused target-feature input read from a device staging buffer (cparams.dflash_embd_src points here)
+    llama_dflash_embd_src dflash_embd_src;
+
+    // device-to-device layer input taps (llama_set_layer_inp_rows_cb): after each ubatch the callback receives the
+    // on-device tensors of the tapped layers, the DFlash draft staging them on its own device
+    llama_layer_inp_rows_cb layer_inp_cb      = nullptr;
+    void *                  layer_inp_cb_user = nullptr;
+
+    // the DFlash draft's device staging buffer for the tapped target-layer features (llama_dflash_staging_buffer):
+    // [n_embd_enc, n_rows] on the draft's first GPU backend, filled by the target's layer-input callback
+    ggml_context_ptr        dflash_stage_ctx;
+    ggml_backend_buffer_ptr dflash_stage_buf;
+    ggml_tensor *           dflash_stage         = nullptr;
+    ggml_backend_t          dflash_stage_backend = nullptr;
 
     // pipeline stages: the MTP draft fed per ubatch (llama_set_nextn_rows_cb); nextn_rows_want: the unmasked nextn rows
     // the host output buffer holds (-1: n_batch, without the cb or the stages)

@@ -26,6 +26,16 @@ struct llama_mtp_h_src {
     int64_t       row_base = 0;          // the target's row of batch row 0 (llama_set_mtp_h_window: the batch is a tail)
 };
 
+// the DFlash draft's fused target-feature input copied on the device from a staging buffer (llama_set_dflash_embd_src)
+// instead of passing through the batch: the target's tapped layer rows are staged on the draft's device by the
+// layer-input callback (llama_set_layer_inp_rows_cb), the draft's embd-batch decode copies from there
+struct llama_dflash_embd_src {
+    const ggml_tensor * src = nullptr;   // staging buffer [n_embd_enc, n_rows] on backend_dst; NULL when unused
+    int64_t       n_rows    = 0;
+    ggml_backend_t backend_dst = nullptr; // the draft's backend on the staging buffer's device
+    int64_t       row0      = 0;         // batch row of the ubatch whose inputs are being set
+};
+
 struct llama_cparams {
     uint32_t n_ctx;           // context size used during inference
     uint32_t n_ctx_seq;       // context for a single sequence
@@ -93,6 +103,7 @@ struct llama_cparams {
     llama_context * ctx_other;
 
     llama_mtp_h_src * mtp_h_src = nullptr; // the context's own, stable across the copies of these parameters
+    llama_dflash_embd_src * dflash_embd_src = nullptr; // the context's own, stable across the copies of these parameters
 
     // a stage of a prefill pipeline over several devices: layers [stage_il0, stage_il1) only. A stage before the last
     // writes its layers' output (qwen4exp: the hc-wide residual) into stage_out; a stage after the first reads its input

@@ -1016,6 +1016,46 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
 
+    // device-to-device layer tap staging (llama_set_layer_inp_rows_cb): the target's tapped layer rows are copied
+    // on-device into the draft's staging buffer, skipping the host round trip through features_buf
+    const ggml_tensor * dev_stage      = nullptr; // the draft's staging buffer [n_embd_enc, n_rows]
+    ggml_backend_t      dev_stage_backend = nullptr;
+    int64_t           dev_stage_rows   = 0; // rows staged so far in the current batch
+    std::vector<float> dev_dummy_buf;        // dummy host embd data for the device path (never read)
+
+    static bool layer_inp_rows_cb_impl(void * user, const llama_layer_inp_rows * r) {
+        auto * impl = static_cast<common_speculative_impl_draft_dflash *>(user);
+        return impl->on_layer_inp_rows(r);
+    }
+
+    bool on_layer_inp_rows(const llama_layer_inp_rows * r) {
+        if (!dev_stage || r->n_layers != target_layer_ids_n) {
+            return false;
+        }
+        const int64_t n_embd_tgt_ = n_embd_tgt;
+        // stage each tapped layer's rows into the draft's buffer at [k*n_embd_tgt, row0]
+        for (uint32_t k = 0; k < r->n_layers; ++k) {
+            const ggml_tensor * src_t = r->tensors[k];
+            ggml_backend_t src_b = r->backends[k];
+            if (!src_t || !src_b || src_t->ne[0] != n_embd_tgt_ || src_t->type != GGML_TYPE_F32) {
+                return false;
+            }
+            ggml_tensor s = *src_t;
+            ggml_tensor d = *dev_stage;
+            s.ne[1] = r->n_rows;
+            s.nb[2] = s.nb[3] = r->n_rows * s.nb[1];
+            s.view_src = nullptr;
+            d.data = (char *) d.data + (size_t) k * n_embd_tgt_ * sizeof(float) + (size_t) r->row0 * d.nb[1];
+            d.ne[0] = n_embd_tgt_;
+            d.ne[1] = r->n_rows;
+            d.nb[2] = d.nb[3] = r->n_rows * d.nb[1];
+            d.view_src = nullptr;
+            ggml_backend_tensor_copy_async(src_b, dev_stage_backend, &s, &d);
+        }
+        dev_stage_rows = r->row0 + r->n_rows;
+        return true;
+    }
+
     common_speculative_impl_draft_dflash(const common_params_speculative & params, uint32_t n_seq,
             common_speculative_type type = COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH)
         : common_speculative_impl(type, n_seq, params.draft.n_max)
@@ -1121,10 +1161,29 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits.
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ !is_dflash2);
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
+
+        // device-to-device layer tap staging: the target's tapped layer rows are copied on-device into the draft's
+        // staging buffer, skipping the host round trip (LLAMA_DFLASH_DEV_TAPS=0 restores the host path)
+        static const bool dev_taps_off = getenv("LLAMA_DFLASH_DEV_TAPS") && atoi(getenv("LLAMA_DFLASH_DEV_TAPS")) == 0;
+        if (!dev_taps_off) {
+            const int64_t n_batch_tgt = llama_n_batch(ctx_tgt);
+            dev_stage = llama_dflash_staging_buffer(ctx_dft, n_embd_enc, n_batch_tgt, &dev_stage_backend);
+            if (dev_stage) {
+                dev_dummy_buf.resize((size_t) n_embd_enc, 0.0f);
+                llama_set_layer_inp_rows_cb(ctx_tgt, layer_inp_rows_cb_impl, this);
+                LOG_INF("%s: device-to-device layer tap staging on %s ([%lld, %lld] F32)\n", __func__,
+                        ggml_backend_name(dev_stage_backend), (long long) n_embd_enc, (long long) n_batch_tgt);
+            } else {
+                LOG_WRN("%s: no GPU backend on the draft for device tap staging, using the host path\n", __func__);
+            }
+        }
     }
 
     ~common_speculative_impl_draft_dflash() override {
         auto * ctx_dft = this->params.ctx_dft;
+        if (this->params.ctx_tgt) {
+            llama_set_layer_inp_rows_cb(this->params.ctx_tgt, nullptr, nullptr);
+        }
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) backend_chains.size(); ++seq_id) {
             if (backend_chains[seq_id] == nullptr) {
                 continue;
@@ -1157,6 +1216,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
+            dev_stage_rows = 0;
             return true;
         }
 
@@ -1167,10 +1227,15 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         const bool has_tokens     = batch_in.has_token();
         const bool has_embeddings = batch_in.has_embd();
         if (has_tokens == has_embeddings) {
+            dev_stage_rows = 0;
             return true;
         }
 
         const int32_t n_tokens = batch_in.size();
+
+        // rows the layer-input callback staged on the draft's device during this batch's target decode
+        const int64_t dev_staged = dev_stage_rows;
+        dev_stage_rows = 0;
 
         // per-seq inclusive batch range (assumes each seq's tokens are contiguous in the batch)
         std::vector<int32_t> i_batch_beg(n_seq, -1);
@@ -1191,6 +1256,22 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
         const int32_t n_ubatch = (int32_t) llama_n_ubatch(ctx_dft);
 
+        // device-to-device tap staging: the layer-input callback staged this batch's rows on the draft's device;
+        // the draft's embd-batch decode copies from there instead of the host gather below
+        bool dev_path = false;
+        if (dev_stage && dev_stage_backend && dev_staged >= n_tokens) {
+            dev_path = llama_set_dflash_embd_src(ctx_dft, dev_stage, dev_staged, dev_stage_backend);
+            if (!dev_path) {
+                LOG_WRN("%s: failed to set the device tap source, using the host path\n", __func__);
+            } else {
+                // the callback's copies are queued on the target's streams: wait for them before the draft reads
+                ggml_backend_synchronize(dev_stage_backend);
+            }
+        }
+
+        // dummy embd data for the device path: the graph input copies from the staging buffer, not from the batch
+        const float * dev_dummy = dev_dummy_buf.empty() ? nullptr : dev_dummy_buf.data();
+
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_batch_beg[seq_id] < 0) {
                 continue;
@@ -1207,26 +1288,37 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             for (int32_t offset = 0; offset < n_rows; offset += n_ubatch) {
                 const int32_t n_chunk = std::min(n_ubatch, n_rows - offset);
 
-                // gather target features per extract layer; the fused decode encodes and
-                // injects them into the K/V cache at the target positions
-                features_buf.resize((size_t) n_chunk * n_embd_enc);
-                for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
-                    const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
-                    if (!layer) {
-                        GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
-                    }
+                if (dev_path) {
+                    // the features are already on the draft's device: point the embd input at the staging buffer rows
+                    llama_set_dflash_embd_window(ctx_dft, i_batch_beg[seq_id] + offset);
+                    batch_inject.clear();
                     for (int32_t i = 0; i < n_chunk; ++i) {
-                        float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
-                        const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
-                        std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                        const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd({ dev_dummy, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                     }
-                }
+                } else {
+                    // gather target features per extract layer; the fused decode encodes and
+                    // injects them into the K/V cache at the target positions
+                    features_buf.resize((size_t) n_chunk * n_embd_enc);
+                    for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+                        const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
+                        if (!layer) {
+                            GGML_ABORT("DFlash: target layer %d input not extracted.", target_layer_ids[k]);
+                        }
+                        for (int32_t i = 0; i < n_chunk; ++i) {
+                            float       * dst = features_buf.data() + (size_t) i * n_embd_enc + k * (size_t) n_embd_tgt;
+                            const float * src = layer + (size_t) (i_batch_beg[seq_id] + offset + i) * n_embd_tgt;
+                            std::memcpy(dst, src, (size_t) n_embd_tgt * sizeof(float));
+                        }
+                    }
 
-                batch_inject.clear();
-                for (int32_t i = 0; i < n_chunk; ++i) {
-                    const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
-                    const llama_pos pos_arr[4] = { p, p, p, 0 };
-                    batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    batch_inject.clear();
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const llama_pos p = batch_in.tokens[i_batch_beg[seq_id] + offset + i].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
+                    }
                 }
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                 if (rc != 0) {
@@ -1237,6 +1329,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
             }
         }
 
+        // the device staging source is good for this batch only
+        if (dev_path) {
+            llama_set_dflash_embd_src(ctx_dft, nullptr, 0, nullptr);
+        }
         return true;
     }
 

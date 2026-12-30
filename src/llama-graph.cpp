@@ -76,7 +76,21 @@ void llm_graph_input_embd::set_input(const llama_ubatch * ubatch) {
         ggml_backend_tensor_set(tokens, ubatch->token, 0, n_tokens*ggml_element_size(tokens));
     }
 
-    if (ubatch->embd && embd && !ubatch->is_mixed()) {
+    if (embd_dev && embd_src && embd_src->src && embd && !ubatch->is_mixed()) {
+        // the DFlash draft's fused target features staged on the device: copy from the staging buffer instead of the
+        // batch's host embd data
+        const int64_t n_tokens = ubatch->n_tokens;
+        const int64_t r0 = embd_src->row0;
+        GGML_ASSERT(embd_src->src->ne[0] == embd->ne[0] && embd_src->src->type == embd->type && ggml_is_contiguous(embd_src->src));
+        GGML_ASSERT(r0 + n_tokens <= embd_src->n_rows);
+        ggml_tensor s = *embd_src->src;
+        ggml_tensor d = *embd;
+        s.data = (char *) s.data + r0*s.nb[1];
+        s.ne[1] = d.ne[1] = n_tokens;
+        s.nb[2] = s.nb[3] = d.nb[2] = d.nb[3] = n_tokens*d.nb[1];
+        s.view_src = d.view_src = nullptr;
+        ggml_backend_tensor_copy_async(embd_src->backend_dst, embd_src->backend_dst, &s, &d);
+    } else if (ubatch->embd && embd && !ubatch->is_mixed()) {
         GGML_ASSERT(n_embd == embd->ne[0]);
 
         const int64_t n_tokens = ubatch->n_tokens;
@@ -139,6 +153,8 @@ bool llm_graph_input_embd::can_reuse(const llm_graph_params & params) {
     res &= (!mixed_tokens) || mixed_tokens->ne[0] == llm_graph_n_tok_rows(params.ubatch);
     res &= (!mixed_embd)   || mixed_embd->ne[1]   == params.ubatch.n_tokens;
     res &= (!scale_rows) || scale_rows->ne[1] == params.ubatch.n_tokens;
+    // embd on the GPU only for a device copy: a graph of one kind is not reused for the other
+    res &= embd_dev == (embd_src && embd_src->src);
 
     return res;
 }

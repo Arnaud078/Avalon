@@ -154,6 +154,9 @@ public:
     bool path_embd  = false;
     bool path_mixed = false;
 
+    const llama_dflash_embd_src * embd_src = nullptr; // embd copied on the device when its source is set (DFlash draft)
+    bool embd_dev = false;                            // built for that copy: embd on the GPU (graph_get_cb)
+
     const int64_t n_embd = 0;
 };
 
